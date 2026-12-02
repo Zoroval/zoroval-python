@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -66,6 +67,9 @@ def gateway(monkeypatch, tmp_path):
     monkeypatch.setattr(doctor.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(doctor.time, "sleep", clock.sleep)
     monkeypatch.setattr(doctor, "Transport", FakeTransport)
+    ledger_dir = tmp_path / "tmp"
+    ledger_dir.mkdir()
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(ledger_dir))
     monkeypatch.setenv("ZOROVAL_INGEST_KEY", KEY)
     FakeTransport.instances = []
 
@@ -180,3 +184,27 @@ def test_cli_rejects_invalid_flags(argv, capsys):
         build_parser().parse_args(["doctor", *argv])
     assert exc.value.code == 2
     assert "invalid" in capsys.readouterr().err
+
+
+def test_earlier_doctor_run_is_not_counted_as_app_traffic(gateway):
+    # Run 1 sends 2 test turns, the app sends nothing, run 2 sends 2 more. The gateway sees all 4.
+    gateway(lambda poll: {"turns": 2, "traces": 1})
+    report, _ = gateway(lambda poll: {"turns": 4, "traces": 2}, min_turns=2)
+    check = _check(report, "recent app traces")
+    assert check["level"] == "warn"
+    assert "no app turns arrived" in check["detail"]
+
+
+def test_app_turns_between_two_doctor_runs_pass(gateway):
+    gateway(lambda poll: {"turns": 2, "traces": 1})
+    # 4 test turns / 2 test traces plus a 2 turn app chat in 1 trace.
+    report, _ = gateway(lambda poll: {"turns": 6, "traces": 3}, min_turns=2)
+    check = _check(report, "recent app traces")
+    assert check["level"] == "pass"
+    assert check["detail"] == "2 turns in 1 trace arrived from the app in the last 5m"
+
+
+def test_unwritable_temp_folder_still_subtracts_this_run(gateway, monkeypatch, tmp_path):
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(tmp_path / "missing" / "dir"))
+    report, _ = gateway(lambda poll: {"turns": 2, "traces": 1}, min_turns=2)
+    assert "no app turns arrived" in _check(report, "recent app traces")["detail"]

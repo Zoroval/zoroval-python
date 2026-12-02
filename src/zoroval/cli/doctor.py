@@ -11,8 +11,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import tempfile
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -26,6 +28,31 @@ from .._version import SCOPE_NAME, __version__
 from . import envfile, setup_report
 
 PASS, WARN, FAIL = "pass", "warn", "fail"
+OWN_KEEP_MS = 24 * 3600 * 1000
+
+
+def _ledger_path(key_id: str, ingest_url: str) -> Path:
+    """Same file name as zoroval-js, so JS and Python doctor runs share one ledger."""
+    digest = hashlib.sha256(f"{key_id} {ingest_url}".encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"zoroval-doctor-{digest}.json"
+
+
+def _read_ledger(path: Path) -> list[dict[str, int]]:
+    """Doctor's own earlier test batches from the last 24 hours. Best effort: [] on any problem."""
+    try:
+        raw = json.loads(path.read_text())
+        cutoff = int(time.time() * 1000) - OWN_KEEP_MS
+        return [{"at": int(e["at"]), "turns": int(e["turns"]), "traces": int(e["traces"])}
+                for e in raw if isinstance(e, dict) and int(e["at"]) >= cutoff]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _write_ledger(path: Path, entries: list[dict[str, int]]) -> None:
+    try:
+        path.write_text(json.dumps(entries))
+    except Exception:  # noqa: BLE001
+        pass  # read-only temp folder: the in-memory copy still covers this run
 
 
 def _rfc3339(dt: datetime) -> str:
@@ -113,7 +140,7 @@ class Report:
 def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float, wait: float,
         skip_test_trace: bool = False, since_s: float = 300.0, min_turns: int = 1) -> Report:
     window_start = datetime.now(timezone.utc) - timedelta(seconds=since_s)
-    own_turns = own_traces = 0
+    own: Optional[dict[str, int]] = None
     report = Report()
     report.add(PASS, "sdk", f"zoroval {__version__}")
     for package in ("openai", "anthropic", "langfuse", "opentelemetry-sdk"):
@@ -140,6 +167,7 @@ def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float
     cfg = _config.Config(api_key=key, ingest_url=ingest_url or file_url or _config.DEFAULT_INGEST_URL,
                          service_name=os.environ.get("ZOROVAL_SERVICE_NAME") or "zoroval-doctor")
     transport = Transport(cfg)
+    ledger = _ledger_path(key_id, cfg.ingest_url)
     status, body = transport.get_json("/v1/ingest/status")
     if status in (401, 403):
         report.add(FAIL, "gateway", f"the gateway refused the key ({status} {body.get('message', '')}). "
@@ -160,7 +188,8 @@ def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float
         if not result.ok:
             report.add(FAIL, "test trace", f"not accepted ({result.status} {result.reason})")
             return report
-        own_turns, own_traces = 2, 1
+        own = {"at": int(time.time() * 1000), "turns": 2, "traces": 1}
+        _write_ledger(ledger, _read_ledger(ledger) + [own])
         report.add(PASS, "test trace", f"sent 2 test turns, batch {batch_id}")
         deadline = time.monotonic() + timeout
         batch: dict[str, Any] = {}
@@ -179,6 +208,9 @@ def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float
         report.add(PASS, "test trace processed", f"batch {batch.get('status')}, "
                    f"{batch.get('spans_received', 0)} spans")
         trace_ids = batch.get("trace_ids") or []
+        if len(trace_ids) != 1:
+            own["traces"] = len(trace_ids)
+            _write_ledger(ledger, [e for e in _read_ledger(ledger) if e["at"] != own["at"]] + [own])
         if len(trace_ids) == 1 and int(since.get("turns", 0)) >= 2:
             report.add(PASS, "grouping", "2 test turns with one conversation id became 1 trace")
         else:
@@ -202,7 +234,13 @@ def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float
         report.add(PASS, "first trace received", f"app traces are arriving (first at {first})")
     else:
         report.add(WARN if wait <= 0 else FAIL, "first trace received",
-                   "no app traces yet. Run your app once, then `zoroval doctor --wait 60`.")
+                   "no app traces yet. Run your app (for a chat app, send two messages in one chat), then run `zoroval doctor --wait 60 --min-turns 2`.")
+    start_ms = int(window_start.timestamp() * 1000)
+    batches = [e for e in _read_ledger(ledger) if own is None or e["at"] != own["at"]]
+    batches += [own] if own else []
+    batches = [e for e in batches if e["at"] >= start_ms]
+    own_turns = sum(e["turns"] for e in batches)
+    own_traces = sum(e["traces"] for e in batches)
     _recent_app_traces(report, transport, window_start, since_s, min_turns, wait_until, own_turns, own_traces)
     ungrouped = int(recent.get("ungrouped_turns") or 0)
     if ungrouped:
