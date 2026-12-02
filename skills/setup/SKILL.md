@@ -38,7 +38,7 @@ Both CLIs print the same report and take the same commands. Flags match except t
 3. **Ask.** Get a yes on the plan. Ask which variable is the conversation id when `notes` says there are several, or none.
 4. **Edit.** For each file: show the diff, wait for yes, apply. Keep edits minimal. The app must load the env file at startup (Python: for example python-dotenv; TypeScript: `.env.local` is loaded by Next.js and `.dev.vars` by `wrangler dev`, other Node apps need `node --env-file-if-exists=.env` on Node 20.19 or 22.9 and newer, otherwise dotenv) so `ZOROVAL_INGEST_KEY` is set. Add that loading if the app does not have it, after asking, and make sure the app still starts when the file is absent: production gets the key from the host, and plain `--env-file` exits with an error when the file is missing.
 5. **Log in.** Run `zoroval login`. With a `ZOROVAL_SETUP` value it connects on its own. Without one it prints a link and a code; ask the user to open it, sign in, check the code and approve. The command writes the key to the git-ignored env file with mode 600 and never shows it (TypeScript: `.dev.vars` for a Worker, `.env.local` for Next.js, `.env` otherwise). If it refuses because the env file is not git-ignored, show the `.gitignore` diff that adds it, wait for yes, then run it again.
-6. **Prove.** Run `zoroval doctor`. Then run the app once (or ask the user to send two messages in one chat) and run `zoroval doctor --wait 60`. Success: every required check is `ok`, "first trace received" passes, and for chat apps there is no "ungrouped" warning (TypeScript on a Worker: no "worker context" warning either).
+6. **Prove.** Run `zoroval doctor` (`npx zoroval doctor` in TypeScript). Success: `key`, `gateway`, `test trace`, `test trace processed` and `grouping` pass, and for TypeScript on a Worker there is no "worker context" warning. Setup is complete once the test trace passes. Zoroval opens the project as Pending and switches it to Connected when the app sends its first real trace, when the developer runs or deploys it. Do not loop on `doctor --wait` or wait for app traffic. Optional, only if the app is already running locally and the user wants to try it now: send two messages in one chat and check the trace in Zoroval.
 7. **Report.** Say what changed (file list), what was proven, and the rollback steps. Say what you did not do (for example: production key not set).
 
 ## Rollback (every case)
@@ -208,6 +208,6 @@ Never put the key in Dockerfiles, CI files or committed config.
 
 ## What success looks like
 
-- `zoroval doctor` prints only `ok` and `warn` lines, and "first trace received" is `ok` after the app ran.
-- For chat apps: two messages in one chat give one trace with two turns, and doctor shows no ungrouped warning. If the app is not a chat app, say so and use `zoroval.trace()` (Python) or `zoroval.trace(name, fn)` (TypeScript).
+- `zoroval doctor` prints only `ok` and `warn` lines, and the test trace checks pass. The project shows Pending until the app's first real trace, then Connected.
+- Optional, if the app is running locally: for chat apps, two messages in one chat give one trace with two turns. If the app is not a chat app, say so and use `zoroval.trace()` (Python) or `zoroval.trace(name, fn)` (TypeScript).
 - The user has the changed-file list and the rollback steps.
