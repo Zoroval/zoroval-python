@@ -32,6 +32,30 @@ def _rfc3339(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def parse_duration(value: Any) -> float:
+    """Seconds from `300`, `60s`, `5m` or `1h`. Raises ValueError when invalid or not positive."""
+    text = str(value).strip().lower()
+    scale = {"s": 1.0, "m": 60.0, "h": 3600.0}
+    factor = 1.0
+    if text and text[-1] in scale:
+        factor, text = scale[text[-1]], text[:-1]
+    try:
+        seconds = float(text) * factor
+    except ValueError:
+        raise ValueError(f"invalid duration {value!r}: use seconds, 60s, 5m or 1h") from None
+    if not seconds > 0 or seconds == float("inf"):
+        raise ValueError(f"invalid duration {value!r}: must be greater than zero")
+    return seconds
+
+
+def _format_duration(seconds: float) -> str:
+    n = int(round(seconds))
+    for unit, size in (("h", 3600), ("m", 60)):
+        if n >= size and n % size == 0:
+            return f"{n // size}{unit}"
+    return f"{n}s"
+
+
 def _find_key(root: Path, env_file: Path) -> tuple[Optional[str], str, Optional[str]]:
     """(key, source, ingest_url). The key is used, never shown."""
     env_path = env_file if env_file.is_absolute() else root / env_file
@@ -87,7 +111,9 @@ class Report:
 
 
 def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float, wait: float,
-        skip_test_trace: bool = False) -> Report:
+        skip_test_trace: bool = False, since_s: float = 300.0, min_turns: int = 1) -> Report:
+    window_start = datetime.now(timezone.utc) - timedelta(seconds=since_s)
+    own_turns = own_traces = 0
     report = Report()
     report.add(PASS, "sdk", f"zoroval {__version__}")
     for package in ("openai", "anthropic", "langfuse", "opentelemetry-sdk"):
@@ -134,6 +160,7 @@ def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float
         if not result.ok:
             report.add(FAIL, "test trace", f"not accepted ({result.status} {result.reason})")
             return report
+        own_turns, own_traces = 2, 1
         report.add(PASS, "test trace", f"sent 2 test turns, batch {batch_id}")
         deadline = time.monotonic() + timeout
         batch: dict[str, Any] = {}
@@ -159,7 +186,8 @@ def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float
                        f"and {since.get('turns', 0)} turns")
 
     # real traffic
-    deadline = time.monotonic() + max(wait, 0.0)
+    wait_until = time.monotonic() + max(wait, 0.0)
+    deadline = wait_until
     first = None
     recent: dict[str, Any] = {}
     while True:
@@ -175,6 +203,7 @@ def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float
     else:
         report.add(WARN if wait <= 0 else FAIL, "first trace received",
                    "no app traces yet. Run your app once, then `zoroval doctor --wait 60`.")
+    _recent_app_traces(report, transport, window_start, since_s, min_turns, wait_until, own_turns, own_traces)
     ungrouped = int(recent.get("ungrouped_turns") or 0)
     if ungrouped:
         report.add(WARN, "grouping (app)", f"{ungrouped} turns in the last 24 h arrived ungrouped. "
@@ -188,10 +217,48 @@ def run(*, root: Path, env_file: Path, ingest_url: Optional[str], timeout: float
     return report
 
 
+def _recent_app_traces(report: Report, transport: Transport, window_start: datetime, since_s: float,
+                       min_turns: int, wait_until: float, own_turns: int, own_traces: int) -> None:
+    """Turns and traces from the app inside the look-back window, minus doctor's own test trace."""
+    turns = traces = ungrouped = 0
+    errors: list[Any] = []
+    while True:
+        status, body = transport.get_json(f"/v1/ingest/status?since={quote(_rfc3339(window_start))}")
+        if status == 200:
+            window = body.get("since") or {}
+            turns = max(0, int(window.get("turns") or 0) - own_turns)
+            traces = max(0, int(window.get("traces") or 0) - own_traces)
+            ungrouped = int(window.get("ungrouped_turns") or 0)
+            errors = window.get("errors") or []
+        if turns >= min_turns or time.monotonic() >= wait_until:
+            break
+        time.sleep(1.0)
+    label = _format_duration(since_s)
+    plural = lambda n, word: f"{n} {word}" + ("" if n == 1 else "s")  # noqa: E731
+    faults = [f"{e.get('reason_code')}: {e.get('count')}" for e in errors]
+    if turns >= min_turns:
+        extra = ([f"{ungrouped} ungrouped"] if ungrouped else []) + ([f"errors {', '.join(faults)}"] if faults else [])
+        report.add(WARN if extra else PASS, "recent app traces",
+                   f"{plural(turns, 'turn')} in {plural(traces, 'trace')} arrived from the app in the last {label}"
+                   + (f" ({'; '.join(extra)})" if extra else ""))
+    elif turns > 0:
+        report.add(WARN, "recent app traces",
+                   f"only {turns} of {min_turns} expected turns arrived in {plural(traces, 'trace')} in the last "
+                   f"{label}. Send the remaining messages in the same chat, then run "
+                   f"`zoroval doctor --wait 60 --min-turns {min_turns}`.")
+    else:
+        report.add(WARN, "recent app traces",
+                   f"no app turns arrived in the last {label}"
+                   + (f" (errors {', '.join(faults)})" if faults else "")
+                   + ". Run your app (for a chat app, send two messages in one chat), then run "
+                   "`zoroval doctor --wait 60 --min-turns 2`.")
+
+
 def main(args: Any) -> int:
     setup_report.doctor_started()
     report = run(root=Path(args.root or "."), env_file=Path(args.env_file), ingest_url=args.ingest_url,
-                 timeout=float(args.timeout), wait=float(args.wait), skip_test_trace=args.no_test_trace)
+                 timeout=float(args.timeout), wait=float(args.wait), skip_test_trace=args.no_test_trace,
+                 since_s=args.since, min_turns=args.min_turns)
     if args.json:
         print(json.dumps({"ok": report.ok, "checks": report.checks}, indent=2))
     else:

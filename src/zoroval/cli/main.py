@@ -9,6 +9,24 @@ from typing import Optional, Sequence
 from .._version import __version__
 
 
+def _duration(value: str) -> float:
+    from .doctor import parse_duration
+    try:
+        return parse_duration(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _positive_int(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"invalid value {value!r}: use a positive whole number")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="zoroval", description="Set up and check Zoroval tracing.")
     parser.add_argument("--version", action="version", version=f"zoroval {__version__}")
@@ -38,6 +56,10 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--ingest-url", help="default: ZOROVAL_INGEST_URL or https://ingest.zoroval.com")
     doctor.add_argument("--timeout", default="30", help="seconds to wait for the test batch (default 30)")
     doctor.add_argument("--wait", default="0", help="seconds to wait for the first app trace (default 0)")
+    doctor.add_argument("--since", type=_duration, default=300.0,
+                        help="how far back to look for app traces: seconds, 60s, 5m or 1h (default 5m)")
+    doctor.add_argument("--min-turns", type=_positive_int, default=1,
+                        help="app turns to wait for with --wait (default 1; use 2 for a chat app)")
     doctor.add_argument("--no-test-trace", action="store_true", help="only read status")
     doctor.add_argument("--json", action="store_true")
     return parser
