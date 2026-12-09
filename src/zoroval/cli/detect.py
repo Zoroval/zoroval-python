@@ -572,10 +572,14 @@ def _plan(report: dict[str, Any]) -> list[str]:
     if 6 in cases:
         plan.append("TypeScript: register an OTLP exporter to the Zoroval endpoint with the key header; "
                     "pass the chat id in experimental_telemetry metadata.")
-    plan.append("Run `zoroval login` (writes the key to the git-ignored env file), then `zoroval doctor`.")
+    plan.append("For local setup, run `zoroval login` only if no key is configured. "
+                "Verify the connection with `zoroval doctor`.")
     if report["deploy_files"]:
-        plan.append("Production: make a deploy key in the app and set ZOROVAL_INGEST_KEY in the host's "
-                    "secret settings yourself; the skill writes nothing there.")
+        plan.append("For an authorized production deployment to the same Zoroval project and ingest endpoint, "
+                    "use the host's configured `ZOROVAL_INGEST_KEY`. If it is missing, transfer the verified key "
+                    "from `.env`, `.env.local` or `.dev.vars` through the host's secret or environment variable "
+                    "interface without printing or committing it. Mint a new key only if the user explicitly "
+                    "requests a separate production key or a different Zoroval project.")
     return plan
 
 
