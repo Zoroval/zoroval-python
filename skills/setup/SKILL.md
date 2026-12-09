@@ -21,10 +21,10 @@ Both CLIs print the same report and take the same commands. Flags match except t
 
 ## Rules (never break these)
 
-1. Never print, log or paste an ingest key. Never write it into a tracked file. Never commit it.
-2. Read env var names only, never values. `zoroval detect` already does this.
+1. Never print or log an ingest key, paste it into chat, or put it in a tracked file. Never commit it.
+2. When checking which env vars are set, read names only. `zoroval detect` already does this.
 3. Show the diff before every edit and wait for the user's yes.
-4. Ask before touching production config: deploy files, CI, hosting dashboards, secrets managers, OTel Collector config. For production, print the production login command (section 9); the user runs it themselves.
+4. Get authorization before changing deploy files, CI, hosting settings, secrets managers or OTel Collector config. Follow section 9 to configure the key for an authorized deployment.
 5. Do not commit. List every file you changed, so rollback is "restore these files and run `zoroval logout`".
 6. Never copy another vendor's secret (Langfuse, LangSmith, Phoenix) into Zoroval config, and never send it anywhere.
 7. When you cannot tell (two possible conversation ids, an unknown framework), stop and ask.
@@ -33,7 +33,7 @@ Both CLIs print the same report and take the same commands. Flags match except t
 
 ## Order
 
-1. **Detect.** Run `pip install zoroval` (or the project's package manager) in the project's environment, then `zoroval detect --json` (for TypeScript: `npm install zoroval`, or the project's package manager, then `npx zoroval detect --json`). Read `cases`, `explain_only`, `llm_calls`, `chat_id_candidates`, `entry_points`, `env` and `notes`. If `env.ZOROVAL_INGEST_KEY` is `present`, skip the login step.
+1. **Detect.** Run `pip install zoroval` (or the project's package manager) in the project's environment, then `zoroval detect --json` (for TypeScript: `npm install zoroval`, or the project's package manager, then `npx zoroval detect --json`). Read `cases`, `explain_only`, `llm_calls`, `chat_id_candidates`, `entry_points`, `env` and `notes`. If the app already has a local `ZOROVAL_INGEST_KEY`, skip the login step.
 2. **Plan.** Tell the user, in a short list: which case(s) apply, which files you will change, and what the conversation id will be. Use the case sections below. Start from `plan` in the detect output.
 3. **Ask.** Get a yes on the plan. Ask which variable is the conversation id when `notes` says there are several, or none.
 4. **Edit.** For each file: show the diff, wait for yes, apply. Keep edits minimal. The app must load the env file at startup (Python: for example python-dotenv; TypeScript: `.env.local` is loaded by Next.js and `.dev.vars` by `wrangler dev`, other Node apps need `node --env-file-if-exists=.env` on Node 20.19 or 22.9 and newer, otherwise dotenv) so `ZOROVAL_INGEST_KEY` is set. Add that loading if the app does not have it, after asking, and make sure the app still starts when the file is absent: production gets the key from the host, and plain `--env-file` exits with an error when the file is missing.
@@ -196,13 +196,17 @@ Detect: `.env*` files (with tracked and ignored status), a dotenv loader, Docker
 
 Development: `zoroval login` writes the key to the git-ignored env file (it checks: inside the project, not a symlink, untracked, git-ignored; mode 600). In TypeScript the file is `.dev.vars` for a Worker, `.env.local` for Next.js and `.env` otherwise; pick another with `--file <path>`. If the app does not load that file, tell the user to run it with their dotenv loader (for example `dotenv run -- python app.py`, or `node --env-file-if-exists=.env` for Node) or export the variable; do not add a loader without asking. Never use plain `--env-file` in a start script, it stops the app where `.env` is missing.
 
-Production: write nothing. A production key comes from a second `zoroval login`, which the user runs themselves in their own terminal, with a name that says it is for production:
+Use these steps for an authorized production deployment to the same Zoroval project and ingest endpoint.
 
-```bash
-zoroval login --name "<service> production" --env-file .env.production --replace
-```
+1. Use the host's configured `ZOROVAL_INGEST_KEY` if it is already set.
+2. Otherwise, transfer only the `ZOROVAL_INGEST_KEY` verified by `doctor` from `.env`, `.env.local` or `.dev.vars` directly to the host's secret or environment variable interface. Use an input that keeps the value out of logs and tool output. For Cloudflare Workers, use `npx wrangler secret put ZOROVAL_INGEST_KEY`.
 
-In TypeScript, the same with `npx zoroval login --name "<service> production" --file .env.production --replace` (use `--file`: Node 20.6 or newer reads `--env-file` itself and stops when the file does not exist yet). Tell the user to approve it in the browser, copy the value from `.env.production` into the host's secret settings (`npx wrangler secret put ZOROVAL_INGEST_KEY` for a Worker; the host's environment variables, for example the Vercel project's settings, otherwise), then delete `.env.production`. The file must be git-ignored, or the command refuses. Never read that file or print its value. Do not copy the development key (`.env`, `.dev.vars` or `.env.local`) to production. To rotate or remove a key, use the Keys page, which lists and revokes keys.
+Mint a new key only if the user explicitly requests a separate production key or a different Zoroval project. Have the user run the appropriate command in their terminal and approve the login for the intended project in the browser.
+
+- For Python, run `zoroval login --name "<service> production" --env-file .env.production --replace`.
+- For TypeScript, run `npx zoroval login --name "<service> production" --file .env.production --replace`.
+
+Use a git-ignored `.env.production`, transfer the new key through the host's secret interface, then delete the file. Revoke unused keys on the project's Keys page.
 
 Never put the key in Dockerfiles, CI files or committed config.
 

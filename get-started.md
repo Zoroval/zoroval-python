@@ -4,10 +4,10 @@ You are helping a developer send their LLM app's traces to Zoroval. Follow these
 
 ## Rules
 
-- Never print, log or paste the ingest key. Never write it into a tracked file. Never commit it.
-- Read env var names only, never their values.
+- Never print or log the ingest key, paste it into chat, or put it in a tracked file. Never commit it.
+- When checking which env vars are set, read names only.
 - Show a diff before every edit and wait for the developer's yes.
-- Ask before touching deploy files, CI, hosting dashboards, secrets managers or Collector config.
+- Get authorization before changing deploy files, CI, hosting settings, secrets managers or Collector config.
 - Do not commit. Keep a list of changed files for rollback.
 - If the prompt gave a `ZOROVAL_SETUP` value, keep it set for every `zoroval` command you run (`npx zoroval` too).
 - Do not turn on redaction yourself. Ask the developer about it only if the code handles payments, health data or government IDs (Aadhaar, PAN, passport). The built-in is `zoroval.init(redact="basic")` in Python and `zoroval.init({ redact: "basic" })` in TypeScript; add it only after their yes.
@@ -30,7 +30,7 @@ Use the SDK for the language of the code that calls the model. Do not choose by 
    - `import zoroval` and `zoroval.init()` at the app entry, after any existing tracing setup and after the env file is loaded. If the app does not already load `.env` (for example with python-dotenv), add that so `ZOROVAL_INGEST_KEY` is set at startup.
    - For chat apps: `with zoroval.conversation(chat_id):` around each chat turn, so one chat becomes one trace.
    - For serverless handlers: `zoroval.flush()` in a `finally` at the end of each handler.
-5. Run `zoroval login`. With a `ZOROVAL_SETUP` value it connects on its own. Without one, ask the developer to open the printed link, sign in, check the code and approve. The key goes into the git-ignored `.env` with mode 600. If `.env` is not git-ignored, the command refuses: show the `.gitignore` diff, get a yes, run it again.
+5. If no local key is configured, run `zoroval login`. With a `ZOROVAL_SETUP` value it connects on its own. Without one, ask the developer to open the printed link, sign in, check the code and approve. The key goes into the git-ignored `.env` with mode 600. If `.env` is not git-ignored, the command refuses: show the `.gitignore` diff, get a yes, run it again.
 6. Run `zoroval doctor` and confirm the connection checks pass: `key`, `gateway`, `test trace`, `test trace processed` and `grouping`. Setup is complete once the test trace passes. Zoroval opens the project as Pending and switches it to Connected when the app sends its first real trace, which happens when the developer runs or deploys the app. Do not wait for app traffic. Optional, only if the app is already running locally and the developer wants to try it now: send two messages in one chat and check the trace in Zoroval.
 7. Report the changed files, what doctor proved, and the rollback: restore the files and run `zoroval logout`.
 
@@ -44,17 +44,18 @@ Use the SDK for the language of the code that calls the model. Do not choose by 
    - Wrap the client: `const openai = zoroval.wrapOpenAI(new OpenAI())`. For plain `fetch` calls to OpenAI, use `zoroval.wrapFetch()` as the `fetch`; if the app calls OpenAI through its own base URL, pass `zoroval.wrapFetch(fetch, { baseURLs: [thatBase] })`.
    - For chat apps: `zoroval.conversation(chatId, () => zoroval.turn({ input }, async (turn) => { ...; turn.setOutput(answer); }))` around each chat turn, so one chat becomes one trace.
    - Send spans before the runtime stops. Long-running Node servers need nothing. Cloudflare Workers: `export default zoroval.withZoroval({ fetch })` (no `init()` needed), and add `nodejs_als` to `compatibility_flags` in `wrangler.toml` or `wrangler.jsonc`, or turns are not grouped into chats (this is a deploy file: show the diff first). Next.js routes: `after(() => zoroval.flush())`. Other Vercel functions: `waitUntil(zoroval.flush())` from `@vercel/functions`.
-5. Run `npx zoroval login`. With a `ZOROVAL_SETUP` value it connects on its own. Without one, ask the developer to open the printed link, sign in, check the code and approve. The key goes into a git-ignored file with mode 600: `.dev.vars` for a Worker, `.env.local` for Next.js, `.env` otherwise. If that file is not git-ignored, the command refuses: show the `.gitignore` diff, get a yes, run it again.
+5. If no local key is configured, run `npx zoroval login`. With a `ZOROVAL_SETUP` value it connects on its own. Without one, ask the developer to open the printed link, sign in, check the code and approve. The key goes into a git-ignored file with mode 600: `.dev.vars` for a Worker, `.env.local` for Next.js, `.env` otherwise. If that file is not git-ignored, the command refuses: show the `.gitignore` diff, get a yes, run it again.
 6. Run `npx zoroval doctor` and confirm the connection checks pass: `key`, `gateway`, `test trace`, `test trace processed` and `grouping`, and for Cloudflare Workers no `worker context` warning. Setup is complete once the test trace passes. Zoroval opens the project as Pending and switches it to Connected when the app sends its first real trace, which happens when the developer runs or deploys the app. Do not wait for app traffic. Optional, only if the app is already running locally (`wrangler dev`, `next dev` or your start command) and the developer wants to try it now: send two messages in one chat and check the trace in Zoroval.
 7. Report the changed files, what doctor proved, and the rollback: restore the files and run `npx zoroval logout`.
 
-## Production (Python)
+## Production
 
-Write nothing to production config. Tell the developer to run `zoroval login --name "<service> production" --env-file .env.production --replace` themselves, approve it in the browser, copy the value into their host's secret settings as `ZOROVAL_INGEST_KEY`, and delete that file. Do not copy the development key from `.env`.
+Use these steps for an authorized deployment to the same Zoroval project and ingest endpoint.
 
-## Production (TypeScript)
+1. Use the host's configured `ZOROVAL_INGEST_KEY` if it is already set.
+2. Otherwise, transfer only the verified `ZOROVAL_INGEST_KEY` from `.env`, `.env.local` or `.dev.vars` directly to the host's secret or environment variable interface. Never print, log or commit the value, or put it in a tracked file.
 
-Write nothing to production config. Tell the developer to run `npx zoroval login --name "<service> production" --file .env.production --replace` themselves and approve it in the browser. Then they add the value as `ZOROVAL_INGEST_KEY` in production themselves (`npx wrangler secret put ZOROVAL_INGEST_KEY` for a Worker, or the host's environment variables, for example the Vercel project's settings) and delete that file. Do not copy the development key from `.dev.vars`, `.env.local` or `.env`.
+Use `login --replace` and browser approval only if the developer explicitly requests a separate production key or a different Zoroval project. Follow section 9 of the setup skill for that flow.
 
 ## Without the SDK
 
