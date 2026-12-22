@@ -1,6 +1,6 @@
 ---
 name: zoroval-setup
-description: Set up Zoroval tracing in a Python or TypeScript/JavaScript repo end to end. Detects the starting point (no tracing, Langfuse, OpenTelemetry only, OpenInference or OpenLLMetry, LangSmith, Vercel AI SDK, serverless or pre-fork servers, monorepos, env files and secrets managers), shows a plan and a diff, signs in with the device flow, proves the first trace arrived grouped as whole conversations, and leaves a rollback list. Use when the user asks to add Zoroval, send traces to Zoroval, or set up LLM monitoring with Zoroval.
+description: Set up Zoroval tracing in a Python, TypeScript/JavaScript or Go repo end to end. Detects the starting point (no tracing, Langfuse, OpenTelemetry only, OpenInference or OpenLLMetry, LangSmith, Vercel AI SDK, serverless or pre-fork servers, monorepos, env files and secrets managers), shows a plan and a diff, signs in with the device flow, proves the first trace arrived grouped as whole conversations, and leaves a rollback list. Use when the user asks to add Zoroval, send traces to Zoroval, or set up LLM monitoring with Zoroval.
 ---
 
 # Set up Zoroval
@@ -15,9 +15,10 @@ Use the SDK for the language of the code that calls the model, not for the repo'
 |---|---|---|
 | Python (OpenAI, Anthropic) | `pip install zoroval` | `zoroval detect\|login\|doctor\|logout` |
 | TypeScript or JavaScript (OpenAI through the `openai` package or `fetch`) | `npm install zoroval` | `npx zoroval detect\|login\|doctor\|logout` |
+| Go (`openai-go`, `anthropic-sdk-go`, `go-openai`, `google.golang.org/genai`, `net/http`) | `go get github.com/zoroval/zoroval-go` | `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest detect\|login\|doctor\|logout` (follow **Steps (Go)** in `get-started.md`) |
 | The Vercel AI SDK (`ai`), or TypeScript or JavaScript calling another provider | no SDK, OpenTelemetry (case 6) | `npx zoroval login\|doctor` |
 
-Both CLIs print the same report and take the same commands. Flags match except the env file option: Python uses `--env-file`, TypeScript uses `--file` (Node intercepts `--env-file`). Below, `zoroval <command>` means the one for the service you are working on, so a TypeScript service runs `npx zoroval <command>`. Never ask a TypeScript service to install Python, or a Python service to install Node packages. For several services, or both languages, set up each service with its own SDK (case 8).
+The CLIs print the same report and take the same commands. Flags match except the env file option: Python uses `--env-file`, TypeScript uses `--file` (Node intercepts `--env-file`), and Go accepts both `--env-file` and `--file`. Below, `zoroval <command>` means the one for the service you are working on, so a TypeScript service runs `npx zoroval <command>` and a Go service runs `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest <command>` (following **Steps (Go)** in `get-started.md`). Never ask a TypeScript or Go service to install Python, or a Python or Go service to install Node packages. For several services, or multiple languages, set up each service with its own SDK (case 8).
 
 ## Rules (never break these)
 
@@ -29,7 +30,7 @@ Both CLIs print the same report and take the same commands. Flags match except t
 6. Never copy another vendor's secret (Langfuse, LangSmith, Phoenix) into Zoroval config, and never send it anywhere.
 7. When you cannot tell (two possible conversation ids, an unknown framework), stop and ask.
 8. If the prompt gave a `ZOROVAL_SETUP` value, keep it set for every `zoroval` command you run.
-9. Do not turn on redaction yourself. Ask the developer about it only if the code handles payments, health data or government IDs (Aadhaar, PAN, passport). Then offer the built-in, `zoroval.init(redact="basic")` in Python or `zoroval.init({ redact: "basic" })` in TypeScript, and add it only after their yes.
+9. Do not turn on redaction yourself. Ask the developer about it only if the code handles payments, health data or government IDs (Aadhaar, PAN, passport). Then offer the built-in, `zoroval.init(redact="basic")` in Python, `zoroval.init({ redact: "basic" })` in TypeScript or `zoroval.Init(zoroval.WithBasicRedaction())` in Go, and add it only after their yes.
 
 ## Order
 
@@ -186,9 +187,9 @@ Rollback: restore the files, `zoroval logout`.
 
 ### 8. Monorepo or several services - choose services only
 
-Detect: more than one `pyproject.toml`, `requirements.txt` or `package.json`; compose or deploy files with several services.
+Detect: more than one `pyproject.toml`, `requirements.txt`, `package.json` or `go.mod`; compose or deploy files with several services.
 
-Ask which services send traces. Then apply the matching case to each chosen service, one at a time, with the SDK of that service's language: `zoroval login --root <service folder>` (Python) or `npx zoroval login --root <service folder>` (TypeScript) per service (one key per service, all bound to the same project), and a distinct `service_name=` in each Python `init()` (`serviceName` in TypeScript). A repo with a Python service and a TypeScript service gets `pip install zoroval` in the first and `npm install zoroval` in the second.
+Ask which services send traces. Then apply the matching case to each chosen service, one at a time, with the SDK of that service's language: `zoroval login --root <service folder>` (Python), `npx zoroval login --root <service folder>` (TypeScript) or `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest login --root <service folder>` (Go) per service (one key per service, all bound to the same project), and a distinct `service_name=` in each Python `init()` (`serviceName` in TypeScript, `zoroval.WithServiceName(name)` in Go). A repo with a Python service and a TypeScript service gets `pip install zoroval` in the first and `npm install zoroval` in the second; a Go service gets `go get github.com/zoroval/zoroval-go`.
 
 ### 9. Env files and secrets managers
 
@@ -205,6 +206,7 @@ Mint a new key only if the user explicitly requests a separate production key or
 
 - For Python, run `zoroval login --name "<service> production" --env-file .env.production --replace`.
 - For TypeScript, run `npx zoroval login --name "<service> production" --file .env.production --replace`.
+- For Go, run `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest login --name "<service> production" --env-file .env.production --replace`.
 
 Use a git-ignored `.env.production`, transfer the new key through the host's secret interface, then delete the file. Revoke unused keys on the project's Keys page.
 
@@ -213,5 +215,5 @@ Never put the key in Dockerfiles, CI files or committed config.
 ## What success looks like
 
 - `zoroval doctor` prints only `ok` and `warn` lines, and the test trace checks pass. The project shows Pending until the app's first real trace, then Connected.
-- Optional, if the app is running locally: for chat apps, two messages in one chat give one trace with two turns. If the app is not a chat app, say so and use `zoroval.trace()` (Python) or `zoroval.trace(name, fn)` (TypeScript).
+- Optional, if the app is running locally: for chat apps, two messages in one chat give one trace with two turns. If the app is not a chat app, say so and use `zoroval.trace()` (Python), `zoroval.trace(name, fn)` (TypeScript) or `zoroval.StartTrace(ctx, name)` (Go).
 - The user has the changed-file list and the rollback steps.
