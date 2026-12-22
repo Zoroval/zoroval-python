@@ -80,20 +80,12 @@ Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `
 
 ## Speed
 
-Zoroval adds less than 1 ms to a typical model call, with redaction on or off. During the call it only keeps a copy of your message list. Building the trace, redaction and sending happen on a background thread, after the call.
-
-Median time added before the request leaves, on a laptop:
-
-| Prompt | Redaction off | `redact="basic"` |
-|---|---|---|
-| 10 KB | under 1 ms | under 1 ms |
-| 100 KB | under 1 ms | under 1 ms |
-| 1 MB | under 1 ms | under 1 ms |
+Before a request leaves, Zoroval typically adds less than 1 ms, for prompts up to 1 MB, with redaction on or off. During the call it only keeps a copy of your message list. Building the trace, redaction and sending happen on a background thread, after the call. In a streamed reply each chunk takes about 0.01 ms.
 
 Three cases differ:
 
 - **Another exporter reads the same spans.** When your app has its own OpenTelemetry provider, or adds a span processor to ours, prompts are processed during the call, so that your exporter gets complete, redacted spans. That adds 1 to 2 ms for 100 KB and about 4 ms for 1 MB, or 10 to 15 ms per 100 KB with `redact="basic"`.
-- **Many large prompts at once.** Python threads share one interpreter, so background work can delay other threads for a few milliseconds at a time. If prompts arrive faster than they can be processed, the oldest traces are dropped and counted in `zoroval.status()`. Your calls do not wait.
+- **Many large prompts at once.** Python threads share one interpreter, so background work can briefly delay other threads: usually a few milliseconds, and up to about 20 ms when `redact="basic"` reads a single 1 MB message. If prompts arrive faster than they can be processed, the oldest traces are dropped and counted in `zoroval.status()`. Your calls do not wait.
 - **`zoroval.flush()`** waits for the background work, up to its timeout.
 
 Measure it on your machine with [benchmarks/call_overhead.py](https://github.com/Zoroval/zoroval-python/blob/main/benchmarks/call_overhead.py).

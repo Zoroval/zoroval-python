@@ -4,6 +4,9 @@ the inline path sends, a frozen export thread must not hold a call, and no one m
 import contextvars
 import dataclasses
 import json
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from types import SimpleNamespace
@@ -288,3 +291,122 @@ def test_queue_limit_counts_content_that_is_still_raw(app):
     assert zoroval.status()["queue_bytes"] <= 300_000
     assert zoroval.status()["spans_dropped"] - before == 3
     assert set(started.sent()) == {"turn 3", "turn 4"}
+
+
+def test_calls_that_end_together_start_one_export_thread(app, monkeypatch):
+    app()
+    processor = _state.get().processor
+    started = []
+
+    class SlowToStart(threading.Thread):
+        def start(self):
+            started.append(self)
+            time.sleep(0.02)
+            super().start()
+
+    callers = [threading.Thread(target=processor._ensure_worker) for _ in range(8)]
+    monkeypatch.setattr(threading, "Thread", SlowToStart)
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join()
+    assert len(started) == 1
+
+
+# Plain init() in a process of its own, as an app calls it: Zoroval makes the global provider.
+PLAIN_INIT = """
+import json, zstandard, zoroval
+from opentelemetry import trace
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.sdk.trace import SpanProcessor
+from zoroval import _state
+from zoroval._transport import SendResult
+
+assert zoroval.init(api_key="zv_ingest_abcdefghijkl_" + "x" * 30, ingest_url="http://127.0.0.1:9", redact="basic")
+state, bodies = _state.get(), []
+state.transport.send = lambda url, body, **kw: bodies.append(body) or SendResult(True, 200)
+
+def sent():
+    assert zoroval.flush(5)
+    out = []
+    for body in bodies:
+        for rs in ExportTraceServiceRequest.FromString(zstandard.ZstdDecompressor().decompress(body)).resource_spans:
+            for ss in rs.scope_spans:
+                out += [(s.name, {kv.key: kv.value.string_value for kv in s.attributes}) for s in ss.spans]
+    bodies.clear()
+    return out
+
+class Theirs(SpanProcessor):
+    def __init__(self):
+        self.seen = []
+    def on_end(self, span):
+        self.seen.append(dict(span.attributes))
+
+def join():
+    theirs = Theirs()
+    trace.get_tracer_provider().add_span_processor(theirs)
+    return theirs
+"""
+
+
+def run_app(body):
+    done = subprocess.run([sys.executable, "-W", "ignore", "-c", PLAIN_INIT + textwrap.dedent(body)],
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+
+
+def test_plain_init_defers_until_another_exporter_joins():
+    run_app("""
+        def turn():
+            with zoroval.turn("t", input="mail a@b.co") as obs:
+                pass
+            return obs.span.attributes
+        assert state.processor._only_reader()
+        assert "zoroval.input" not in turn()
+        assert sent()[0][1]["zoroval.input"] == '"mail [EMAIL]"'
+        theirs = join()
+        assert not state.processor._only_reader()
+        turn()
+        assert theirs.seen[0]["zoroval.input"] == sent()[0][1]["zoroval.input"] == '"mail [EMAIL]"'
+    """)
+
+
+def test_openai_client_with_plain_init():
+    pytest.importorskip("openai")
+    run_app("""
+        import openai
+        try:
+            import httpx2 as httpx
+        except ImportError:
+            import httpx
+        def handler(request):
+            choice = {"index": 0, "finish_reason": "stop"}
+            if json.loads(request.content).get("stream"):
+                chunk = {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+                         "choices": [{**choice, "delta": {"content": "to a@b.co"}}]}
+                return httpx.Response(200, content=f"data: {json.dumps(chunk)}\\n\\ndata: [DONE]\\n\\n".encode(),
+                                      headers={"content-type": "text/event-stream"})
+            return httpx.Response(200, json={"id": "c", "object": "chat.completion", "created": 1, "model": "m",
+                                             "choices": [{**choice, "message": {"role": "assistant", "content": "to a@b.co"}}]})
+        client = openai.OpenAI(api_key="k", base_url="http://f.test/v1",
+                               http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+        def calls():
+            history = [{"role": "user", "content": "I am a@b.co"}]
+            reply = client.chat.completions.create(model="m", messages=history).choices[0].message
+            history.append(reply)
+            for _ in client.chat.completions.create(model="m", messages=history, stream=True):
+                pass
+            reply.content = "changed"
+        calls()
+        deferred = sent()
+        assert len(deferred) == 2 and state.processor._only_reader()
+        assert len(json.loads(deferred[1][1]["gen_ai.input.messages"])) == 2
+        for _, attrs in deferred:
+            assert "a@b.co" not in json.dumps(attrs) and "changed" not in json.dumps(attrs)
+            assert "to [EMAIL]" in attrs["gen_ai.output.messages"]
+        theirs = join()
+        calls()
+        keys = ("gen_ai.input.messages", "gen_ai.output.messages")
+        assert [[a[k] for k in keys] for a in theirs.seen] == [[a[k] for k in keys] for _, a in deferred]
+        assert zoroval.status()["internal_errors"] == 0
+    """)

@@ -204,6 +204,7 @@ class ZorovalSpanProcessor(SpanProcessor):
     def _init_runtime(self) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
+        self._starting = threading.Lock()           # held while the export thread is being started
         self._queue: Deque[_Item] = deque()
         self._retry: Deque[_Batch] = deque()       # batches put back; older than everything in _queue
         self._retry_spans = 0
@@ -228,11 +229,18 @@ class ZorovalSpanProcessor(SpanProcessor):
     def _ensure_worker(self) -> None:
         if self._pid != os.getpid():
             self._after_fork_in_child()
-        if self._thread is None or not self._thread.is_alive():
-            if self._stopping:
-                return
-            self._thread = threading.Thread(target=self._run, name="zoroval-export", daemon=True)
-            self._thread.start()
+        if self._thread is not None and self._thread.is_alive():
+            return
+        # The app's first calls can end at the same moment on several threads: one of them starts it.
+        if not self._starting.acquire(blocking=False):
+            return
+        try:
+            if not self._stopping and (self._thread is None or not self._thread.is_alive()):
+                thread = threading.Thread(target=self._run, name="zoroval-export", daemon=True)
+                thread.start()
+                self._thread = thread
+        finally:
+            self._starting.release()
 
     # ------------------------------------------------------------------ content processed later
 

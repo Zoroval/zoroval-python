@@ -67,7 +67,7 @@ def _copy(value: Any, size: list[int], depth: int) -> Any:
         return tuple([_copy(item, size, depth + 1) for item in value])
     if isinstance(value, enum.Enum) or kind.__name__ in NOT_GIVEN_NAMES:
         return value
-    if hasattr(kind, "__pydantic_fields__") and hasattr(kind, "__pydantic_serializer__"):
+    if hasattr(kind, "__pydantic_serializer__") and hasattr(kind, "__pydantic_fields_set__"):
         return _copy_model(value, kind, size, depth)
     raise CannotSnapshot(kind.__name__)
 

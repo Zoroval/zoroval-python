@@ -183,6 +183,47 @@ def _asyncio(size: int, port: int, tasks: int, each: int) -> dict:
     return asyncio.run(main())
 
 
+def _shapes(count: int) -> dict:
+    """Whole-call time for other kinds of call, traced and untraced in turns."""
+    import openai
+    http = _httpx()
+    chunk = {"id": "c", "object": "chat.completion.chunk", "created": 1, "model": "m",
+             "choices": [{"index": 0, "delta": {"content": "word "}, "finish_reason": None}]}
+    events = (f"data: {json.dumps(chunk)}\n\n" * 500 + "data: [DONE]\n\n").encode()
+
+    def handler(request):
+        if json.loads(request.content).get("stream"):
+            return http.Response(200, content=events, headers={"content-type": "text/event-stream"})
+        return http.Response(200, json=REPLY)
+
+    client = openai.OpenAI(api_key="sk-test", base_url="http://fake.test/v1",
+                           http_client=http.Client(transport=http.MockTransport(handler)))
+    completions = client.chat.completions
+    traced = type(completions).create
+    alone = getattr(traced, "__wrapped__", traced)
+    reply = alone(completions, model="m", messages=messages(2000)).choices[0].message
+    text = (TEXT * 5000)[:1_000_000]
+    shapes = {
+        "500-chunk stream": {"messages": messages(10_000), "stream": True},
+        "one 1 MB message": {"messages": [{"role": "user", "content": text}]},
+        "100 SDK replies in history": {"messages": [{"role": "user", "content": "hi"}, reply] * 100},
+    }
+    out = {}
+    for name, kwargs in shapes.items():
+        times: dict[str, list[float]] = {"traced": [], "alone": []}
+        for i in range(count + 3):
+            for who, create in (("traced", traced), ("alone", alone)):
+                start = time.perf_counter()
+                result = create(completions, model="m", **kwargs)
+                if kwargs.get("stream"):
+                    assert sum(1 for _ in result) == 500
+                if i >= 3:
+                    times[who].append((time.perf_counter() - start) * 1000)
+                time.sleep(0.005)
+        out[name] = {who: _quantiles(values) for who, values in times.items()}
+    return out
+
+
 def _httpx():
     try:
         import httpx2 as httpx
@@ -193,6 +234,8 @@ def _httpx():
 
 def _row(kind: str, mode: str, label: str, port: int) -> dict:
     _start(mode, port)
+    if kind == "shapes":
+        return _shapes(30)
     size = SIZES[label]
     if kind == "single":
         return _one_at_a_time(size, 50)
@@ -214,7 +257,9 @@ def main() -> None:
         if mode != "bare":
             import zoroval
             status = zoroval.shutdown(10)
-            out["sent"], out["lost"] = status["spans_exported"], status["spans_dropped"] + status["spans_failed"]
+            out["sent"], out["dropped"], out["failed"] = (
+                status["spans_exported"], status["spans_dropped"], status["spans_failed"])
+            out["errors"] = sum(status[name] for name in ("internal_errors", "redact_errors", "unserializable_fields"))
         print(json.dumps(out))
         return
 
@@ -223,10 +268,10 @@ def main() -> None:
     server.start()
     port = parent.recv()
     results: dict[str, dict] = {}
-    for kind in ("single", "threads", "asyncio"):
-        for label in SIZES if kind == "single" else BUSY_SIZES:
+    for kind in ("single", "shapes", "threads", "asyncio"):
+        for label in {"single": SIZES, "shapes": ("-",)}.get(kind, BUSY_SIZES):
             for mode in MODES:
-                if kind != "single" and mode.endswith("exporter"):
+                if (kind != "single" and mode.endswith("exporter")) or (kind == "shapes" and mode == "bare"):
                     continue
                 run = subprocess.run([sys.executable, os.path.abspath(__file__), "--row", kind, mode, label, str(port)],
                                      capture_output=True, text=True, check=True)
@@ -246,6 +291,12 @@ def main() -> None:
                 bare = cell("single", label, "bare", part + " alone")
                 parts.append(f"{part} {ours['p50'] - alone['p50']:7.2f} ({ours['p99']:6.1f}, {bare['p99']:5.1f})")
             print(f"  {label:>6}  {mode:<15} {'   '.join(parts)}")
+    print("Other calls, median ms added to the whole call (p99 traced, p99 alone)")
+    for mode in MODES[1:3]:
+        for name, row in results[f"shapes|-|{mode}"].items():
+            if isinstance(row, dict):
+                traced, alone = row["traced"], row["alone"]
+                print(f"  {name:<27} {mode:<6} {traced['p50'] - alone['p50']:7.2f} ({traced['p99']:6.1f}, {alone['p99']:6.1f})")
     print("Many calls at once, whole call in ms (median / p99)")
     for label in BUSY_SIZES:
         for mode in MODES[:3]:
@@ -253,8 +304,12 @@ def main() -> None:
             lag = cell("asyncio", label, mode, "lag")
             print(f"  {label:>6}  {mode:<15} threads {threads['p50']:6.1f} / {threads['p99']:6.1f}   "
                   f"asyncio {loop['p50']:6.1f} / {loop['p99']:6.1f}   loop lag p99 {lag['p99']:5.1f} max {lag['max']:5.1f}")
-    lost = {name: row["lost"] for name, row in results.items() if row.get("lost")}
+    lost = {name: f"{row['dropped']} dropped from a full queue, {row['failed']} failed, {row['sent']} sent"
+            for name, row in results.items() if row.get("dropped") or row.get("failed")}
     print("Spans not delivered:", lost or "none")
+    errors = {name: row["errors"] for name, row in results.items() if row.get("errors")}
+    if errors:   # content that was not processed would make the numbers look better than they are
+        print("Errors while processing content:", errors)
     if args.json:
         with open(args.json, "w") as handle:
             json.dump(results, handle, indent=1)
