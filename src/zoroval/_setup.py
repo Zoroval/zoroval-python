@@ -86,9 +86,9 @@ def _own_logs_provider(cfg: _config.Config) -> Any:
     """No SDK LoggerProvider is global: make one and set it, so instrumentors that put content in log
     events (OTel contrib botocore, google-genai) have somewhere to emit. None if someone else won."""
     global _own_logger_provider
-    from opentelemetry._logs import get_logger_provider, set_logger_provider
-    from opentelemetry.sdk._logs import LoggerProvider
     from opentelemetry.sdk.resources import Resource
+
+    from ._otel_logs import LoggerProvider, get_logger_provider, set_logger_provider
     attrs = {"service.name": cfg.service_name}
     if cfg.environment:
         attrs["deployment.environment.name"] = cfg.environment
@@ -109,10 +109,11 @@ def _install_set_logger_provider_hook() -> None:
     if _log_hook_installed:
         return
     try:
-        import opentelemetry._logs._internal as logs_module
-        from opentelemetry.sdk._logs import LoggerProvider
+        from ._otel_logs import LoggerProvider
+        from ._otel_logs import api_internal as logs_module
         original = logs_module._set_logger_provider
-    except (ImportError, AttributeError):
+    except (ImportError, AttributeError) as error:
+        internal_error("logger_provider_hook", error)
         return
 
     def _set_logger_provider(logger_provider: Any, log: bool) -> None:
@@ -137,11 +138,8 @@ def _remove_set_logger_provider_hook() -> None:
     global _log_hook_installed, _original_set_logger_provider
     if not _log_hook_installed or _original_set_logger_provider is None:
         return
-    try:
-        import opentelemetry._logs._internal as logs_module
-        logs_module._set_logger_provider = _original_set_logger_provider
-    except ImportError:
-        pass
+    from ._otel_logs import api_internal as logs_module
+    logs_module._set_logger_provider = _original_set_logger_provider
     _log_hook_installed = False
     _original_set_logger_provider = None
 
@@ -150,16 +148,10 @@ def _attach_logs(cfg: _config.Config, transport: Transport) -> Any:
     """The OTel contrib instrumentors put message content in GenAI log events. Export those events
     (and only those) to /v1/logs, through the app's SDK LoggerProvider or one we create."""
     try:
-        from opentelemetry._logs import get_logger_provider
-        from opentelemetry.sdk._logs import LoggerProvider
-        from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+        from ._otel_logs import (BatchLogRecordProcessor, LoggerProvider, LogRecordExporter, LogRecordExportResult,
+                                 get_logger_provider)
     except ImportError:
         return None
-    try:  # newer SDKs renamed the exporter base class
-        from opentelemetry.sdk._logs.export import LogRecordExporter as LogExporter
-        from opentelemetry.sdk._logs.export import LogRecordExportResult as LogExportResult
-    except ImportError:
-        from opentelemetry.sdk._logs.export import LogExporter, LogExportResult  # type: ignore[no-redef]
     provider = get_logger_provider()
     if not isinstance(provider, LoggerProvider):
         provider = _own_logs_provider(cfg)
@@ -170,20 +162,20 @@ def _attach_logs(cfg: _config.Config, transport: Transport) -> Any:
 
     import time
 
-    class _ZorovalLogExporter(LogExporter):  # type: ignore[misc]
+    class _ZorovalLogExporter(LogRecordExporter):  # type: ignore[misc]
         def export(self, batch: Sequence[Any]) -> Any:
             try:
                 if not cfg.api_key:
-                    return LogExportResult.FAILURE
+                    return LogRecordExportResult.FAILURE
                 body = transport.compress(transport.encode_logs(batch))
                 result = transport.send(cfg.logs_url, body, deadline=time.monotonic() + 30, kind="logs")
                 if result.ok:
                     COUNTERS.add("logs_exported", len(batch) - result.rejected)
-                    return LogExportResult.SUCCESS
+                    return LogRecordExportResult.SUCCESS
                 COUNTERS.add("logs_failed", len(batch))
             except Exception as error:  # noqa: BLE001
                 internal_error("log_export", error)
-            return LogExportResult.FAILURE
+            return LogRecordExportResult.FAILURE
 
         def shutdown(self) -> None:
             pass

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: with OpenTelemetry 1.46 or newer, an app that set its own LoggerProvider after `zoroval.init()` was refused and its log exporters received nothing. They receive log records again, as with older versions.
+
 ## 0.3.1
 
 - OpenAI Responses: built-in tool calls (web search, file search, code interpreter, MCP and others) are recorded as tool calls with their query or arguments, in the output and in the input history. Before, only their type was kept.
