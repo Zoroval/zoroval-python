@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Model calls no longer wait for tracing work. Prompts, outputs, tool calls, turn inputs and metadata are copied during the call, then built, redacted and serialized on the export thread. Before the request leaves, the SDK now typically adds less than 1 ms, also for a 1 MB prompt with redaction on (it was over 100 ms).
 - When another span processor reads the same spans, the app brings its own TracerProvider, or it has its own `redact` function, content is still processed during the call, so other exporters get the same redacted spans as before.
@@ -11,6 +11,8 @@
 - `redact` now also covers the error message of a failed Responses reply, `set_error("text")` and stop sequences. Your own `redact` function now also gets metadata and error messages, as the built-in did.
 - Fixed: when an app's first calls ended at the same moment on several threads, more than one export thread could start, and `flush()` or `shutdown()` could return before every trace was sent.
 - `benchmarks/call_overhead.py` measures what the SDK adds to a call.
+- Fixed: with OpenTelemetry 1.30 to 1.34, GenAI log events (prompts and replies from instrumentors that log them) were never sent.
+- When `shutdown()` or the process exit runs out of time, one log line says how many spans were lost, and all of them are counted in `spans_failed`. Batch jobs should call `zoroval.flush(60)` before they end.
 
 ## 0.3.2
 
