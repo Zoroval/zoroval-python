@@ -4,7 +4,7 @@ The Zoroval Python SDK. It sends your LLM app's traces to Zoroval as whole conve
 
 - One line to start. OpenAI and Anthropic calls are traced automatically.
 - One trace per conversation.
-- Safe for production: it never raises into your code, and it processes and sends traces in the background. See [Speed](#speed).
+- Safe for production: never raises into your code; trace serialization, redaction, and HTTP delivery run in the background. See [Performance and reliability](#performance-and-reliability).
 - Keeps your current tracing. No rip and replace.
 
 ## Install and set up
@@ -78,51 +78,50 @@ with zoroval.trace("nightly-report"):
 
 Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`.
 
-## Speed
+## Performance and reliability
 
-Before a request leaves, Zoroval typically adds less than 1 ms, for prompts up to 1 MB, with built-in redaction on or off. During the call it only keeps a copy of your message list. Building the trace, redaction and sending happen on a background thread, after the call. In a streamed reply each chunk takes about 0.01 ms.
+Tracing is non-blocking and fail-open. On the request path, the SDK copies only the message payload references and delegates trace building, built-in redaction, and HTTP delivery to a background thread. Under sustained backpressure or network outages, the oldest queued traces are dropped rather than blocking your app, and counted in `zoroval.status()`.
 
-Four cases differ:
+Operational details to keep in mind:
 
-- **Another exporter reads the same spans.** When your app has its own OpenTelemetry provider, or adds a span processor to ours, prompts are processed during the call, so that your exporter gets complete, redacted spans. That adds 1 to 2 ms for 100 KB and about 4 ms for 1 MB, or 10 to 15 ms per 100 KB with `redact="basic"`.
-- **Your own `redact` function.** Prompts are then processed during the call, and the function's own time is added.
-- **Many large prompts at once.** Python threads share one interpreter, so background work can briefly delay other threads: usually a few milliseconds, and up to about 20 ms when `redact="basic"` reads a single 1 MB message. If prompts arrive faster than they can be processed, the oldest traces are dropped and counted in `zoroval.status()`. Your calls do not wait.
-- **`zoroval.flush()` and process exit** wait for the background work, up to their timeout: 5 seconds unless you set another. A batch job that sends many large prompts should call `zoroval.flush(60)` before it ends, or the traces still waiting are lost. The SDK then logs how many, and counts them in `zoroval.status()`.
+- **Shared OpenTelemetry provider:** If your app registers its own OpenTelemetry provider or attaches a custom span processor, prompts are processed synchronously on the call path so downstream exporters receive complete, redacted spans.
+- **Custom `redact` functions:** User-supplied `redact` callbacks run synchronously on the calling thread (so they can access request context) and add their own execution time to the call.
+- **GIL contention on large payloads:** Because Python threads share the GIL, heavy background redaction on very large prompts (for example, 1 MB payloads with `redact="basic"`) can add brief CPU contention across threads.
+- **Flushing and process exit:** `zoroval.flush()` and process exit wait up to 5 seconds by default for queued traces. For batch jobs with large volumes, call `zoroval.flush(60)` before exiting; any unsent traces are logged and counted in `zoroval.status()`.
 
-Each model call's span carries `zoroval.sdk.overhead_us`, the time the SDK took inside that call. Measure it on your machine with [benchmarks/call_overhead.py](https://github.com/Zoroval/zoroval-python/blob/main/benchmarks/call_overhead.py).
+Each model call span records `zoroval.sdk.overhead_us` (microseconds spent in the SDK on the call path). To benchmark call-path overhead in your own environment, run [benchmarks/call_overhead.py](https://github.com/Zoroval/zoroval-python/blob/main/benchmarks/call_overhead.py).
 
 ## Privacy
 
-Prompts, outputs and tool calls are sent as they are unless you turn on redaction.
+Prompts, outputs, and tool calls are sent as captured unless redaction is enabled.
 
-**Built-in redaction** is off by default. Turn it on with:
+**Built-in redaction** is off by default. Enable it with:
 
 ```python
 zoroval.init(redact="basic")
 ```
 
-Before anything leaves your app, it replaces these values with a label:
+Before data leaves your app, built-in redaction replaces the following patterns in-process:
 
-| Value | Label |
+| Pattern | Label |
 |---|---|
-| Payment card numbers: 13 to 19 digits that start like a card and pass the card check digit | `[CARD]` |
+| Luhn-validated payment card numbers (13 to 19 digits) | `[CARD]` |
 | Email addresses | `[EMAIL]` |
-| Phone numbers written with + and a country code, such as +91 98765 43210. Indian mobile numbers without + only when a phone word comes right before them (phone, mobile, mob, cell, contact, WhatsApp, call, ph, tel, "my number is") or they sit under a key such as phone, mobile, phone_number, contact or whatsapp | `[PHONE]` |
-| Aadhaar numbers: 12 digits that pass the Aadhaar check digit | `[AADHAAR]` |
+| International phone numbers with `+` and country code (e.g., `+91 98765 43210`), plus 10-digit Indian mobile numbers when preceded by a phone label or stored under a phone-related key | `[PHONE]` |
+| Verhoeff-validated 12-digit Aadhaar numbers | `[AADHAAR]` |
 | PAN numbers | `[PAN]` |
-| API keys and tokens with a known prefix (OpenAI, Anthropic, Stripe, Razorpay, GitHub, GitLab, AWS, Slack, Google, Hugging Face, npm, SendGrid, Zoroval), JWTs, bearer tokens and private keys | `[SECRET]` |
+| Known API keys and tokens (OpenAI, Anthropic, Stripe, Razorpay, GitHub, GitLab, AWS, Slack, Google, Hugging Face, npm, SendGrid, Zoroval), JWTs, bearer tokens, and private keys | `[SECRET]` |
 
-It finds these with or without spaces, dashes or line breaks, and in full-width or Indian-script digits. A 10-digit number on its own, or with only 0 or 91 in front, is kept: `8123456789` and `{"id": "9876543210"}` stay as they are, `call me on 98765 43210` and `{"phone": "9876543210"}` do not. A 12-digit number that could be Aadhaar is kept when a word such as order, PNR, invoice, AWB or tracking comes right before it or is its key, as in `{"order_id": "234567890124"}`. Numbers stored as integers are left alone unless the key names a phone, mobile, card or Aadhaar field, as in `{"phone": 9876543210}`.
+Matches handle spaces, hyphens, line breaks, and full-width or Indian-script digits. Bare numeric IDs without phone context (such as `{"id": "9876543210"}`) and 12-digit identifiers under order/tracking keys (such as `order_id`, `pnr`, `invoice`, `awb`, `tracking`) are preserved. Numeric values are left untouched unless stored under a phone, card, or Aadhaar key.
 
-It does not find names, addresses, health details, bank account or UPI IDs, landline numbers without +, or anything not in the table. It matches patterns, so it can miss a value written an unusual way, and it can replace an ID that happens to look like a card or Aadhaar number.
+Pattern-based redaction does not detect names, street addresses, health records, bank accounts, UPI IDs, or local landlines without a country code. Because matching is pattern-based, unusual formats may be missed and IDs matching card or Aadhaar checksums may be redacted.
 
-**Your own function:** `zoroval.init(redact=fn)` passes each prompt, output and tool call through `fn`. To use both, `zoroval.init(redact=["basic", fn])`: the built-in runs first and `fn` gets its output. If `fn` raises or returns `None`, that field is dropped, never sent raw.
+**Custom redaction:** Pass `zoroval.init(redact=fn)` to scrub prompts, outputs, and tool calls with your own function, or `zoroval.init(redact=["basic", fn])` to run built-in redaction first. If `fn` raises or returns `None`, that field is dropped rather than sent raw.
 
-- Redaction also covers the standard prompt and output fields of other tools' spans. Both the built-in and your own function also cover metadata, error messages and stop sequences; your function gets a string for each error message and stop sequence. User ids, conversation ids, tags and span names are sent as you set them.
-- While redaction is on, GenAI log events are not sent.
-- Redaction runs in your process, normally on a background thread. The built-in needs 10 to 15 ms of processor time per 100 KB of text on a laptop, and none when it is off. See [Speed](#speed).
-- Your own function runs during the call, on the calling thread, so it can read the state of the request. It adds its own time to the call.
-- Only LLM spans are sent. Your app's HTTP, database and other spans stay with you.
+- Redaction also applies to metadata, error messages, stop sequences, and standard prompt/output attributes on third-party LLM spans. User IDs, conversation IDs, tags, and span names are sent as provided.
+- GenAI log events are disabled while redaction is enabled.
+- Built-in redaction runs in-process on the background thread (zero overhead when disabled); custom `redact` functions run on the calling thread. See [Performance and reliability](#performance-and-reliability).
+- Only LLM spans are exported. Your app's HTTP, database, and other spans stay in your existing observability stack.
 
 ## License
 
