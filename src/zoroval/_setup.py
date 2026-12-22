@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import atexit
 import os
+import sys
 import threading
 from typing import Any, Callable, Optional, Sequence
 
 from opentelemetry import trace as otel_trace
 
 from . import _config, _state
+from ._on_import import OnImport
 from ._processor import ZorovalSpanProcessor
 from ._transport import Transport
 from ._util import COUNTERS, internal_error, log_once, logger
@@ -31,6 +33,7 @@ _hook_installed = False
 _original_set_provider: Optional[Callable[..., Any]] = None
 _atexit_registered = False
 _own_tracer_provider: Any = None   # the provider Zoroval created, if it did
+_waiting: list[OnImport] = []       # provider packages the app has not imported yet
 
 
 def _sdk_provider_class() -> Any:
@@ -213,7 +216,7 @@ def init(api_key: Optional[str] = None, *, ingest_url: Optional[str] = None, ser
     """Start Zoroval tracing. Safe to call more than once; never raises.
 
     api_key: defaults to the ZOROVAL_INGEST_KEY environment variable.
-    instrument: True (OpenAI and Anthropic when installed), False, or a list such as ["openai"].
+    instrument: True (OpenAI and Anthropic, when the app imports them), False, or a list such as ["openai"].
     redact: off by default. "basic" replaces card numbers, emails, phone numbers, Aadhaar, PAN and
     API keys with labels; a function(value) -> value runs your own; ["basic", fn] runs both, basic first.
     sample_rate: head sampling, 0.0 to 1.0, kept whole per conversation (or per trace).
@@ -323,9 +326,23 @@ def _instrument(state: _state.State, instrument: Any) -> None:
             else:
                 log_once(f"unknown-integration:{name}", "zoroval: unknown integration %r ignored.", name)
                 continue
-            state.instrumented[name] = module.instrument()
+            if name in sys.modules or name == "litellm":   # that one waits for its import itself
+                state.instrumented[name] = module.instrument()
+            else:
+                state.instrumented[name] = False
+                _wait_for(state, name, module)
         except Exception as error:  # noqa: BLE001
             internal_error(f"instrument.{name}", error)
+
+
+def _wait_for(state: _state.State, name: str, module: Any) -> None:
+    """Wrap the provider's client when the app imports it. Never import it for the app: see _on_import."""
+    def then(_module: Any) -> None:
+        state.instrumented[name] = module.instrument()
+
+    watch = OnImport(name, then)
+    _waiting.append(watch)
+    watch.add()
 
 
 def instrument_openai() -> bool:
@@ -366,6 +383,8 @@ def shutdown(timeout: Optional[float] = None) -> dict[str, Any]:
                 state.log_processor.shutdown()
             except Exception as error:  # noqa: BLE001
                 internal_error("log_shutdown", error)
+        while _waiting:
+            _waiting.pop().remove()
         from .integrations import anthropic as anthropic_module
         from .integrations import openai as openai_module
         from .integrations import litellm as litellm_module

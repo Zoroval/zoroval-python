@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `zoroval.init()` no longer imports `openai` or `anthropic` for your app. It connects to each one when your app imports it. An app that uses only OpenAI and has `anthropic` installed starts about a second faster and uses about 45 MB less memory, and Python's garbage collection pauses are shorter. Until your app imports a package, `status()["instrumented"]` shows it as `False`.
+
 ## 0.4.0
 
 - Model calls no longer wait for tracing work. Prompts, outputs, tool calls, turn inputs and metadata are copied during the call, then built, redacted and serialized on the export thread. Before the request leaves, the SDK now typically adds less than 1 ms, also for a 1 MB prompt with redaction on (it was over 100 ms).

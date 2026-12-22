@@ -13,6 +13,7 @@ import contextvars
 import sys
 from typing import Any
 
+from .._on_import import OnImport
 from .._util import internal_error
 
 MODULE = "litellm.litellm_core_utils.thread_pool_executor"
@@ -20,60 +21,11 @@ MARK = "__zoroval_context__"
 _patched: list[Any] = []
 
 
-class _PatchOnImport:
-    """A finder for LiteLLM's pool module only: when the app imports LiteLLM after init(), the pool is
-    patched as soon as its module has run. Every other import is left to the other finders."""
-
-    def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-        if fullname != MODULE:
-            return None
-        try:
-            for finder in sys.meta_path:
-                if finder is self or not hasattr(finder, "find_spec"):
-                    continue
-                spec = finder.find_spec(fullname, path, target)
-                if spec is not None:
-                    if spec.loader is not None and hasattr(spec.loader, "exec_module"):
-                        spec.loader = _Loader(spec.loader)
-                    return spec
-        except Exception as error:  # noqa: BLE001
-            internal_error("litellm.find_spec", error)
-        return None
-
-
-class _Loader:
-    def __init__(self, loader: Any) -> None:
-        self._loader = loader
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._loader, name)
-
-    def create_module(self, spec: Any) -> Any:
-        return self._loader.create_module(spec)
-
-    def exec_module(self, module: Any) -> None:
-        self._loader.exec_module(module)
-        try:
-            _remove_finder()
-            _patch(module)
-        except Exception as error:  # noqa: BLE001
-            internal_error("litellm.patch_on_import", error)
-
-
-_finder = _PatchOnImport()
-
-
-def _remove_finder() -> None:
-    while _finder in sys.meta_path:
-        sys.meta_path.remove(_finder)
-
-
 def instrument() -> bool:
     """Patch LiteLLM's logging pool now if LiteLLM is loaded, or when it is imported. Never imports it."""
     module = sys.modules.get(MODULE)
     if module is None:
-        if _finder not in sys.meta_path:
-            sys.meta_path.insert(0, _finder)
+        _finder.add()
         return False
     return _patch(module)
 
@@ -106,6 +58,9 @@ def _patch(module: Any) -> bool:
     return True
 
 
+_finder = OnImport(MODULE, _patch)
+
+
 def _without_current_span(fn: Any, *args: Any, **kwargs: Any) -> Any:
     from opentelemetry import context as otel_context
     token = otel_context.attach(otel_context.Context())
@@ -116,7 +71,7 @@ def _without_current_span(fn: Any, *args: Any, **kwargs: Any) -> Any:
 
 
 def uninstrument() -> None:
-    _remove_finder()
+    _finder.remove()
     while _patched:
         executor = _patched.pop()
         try:
