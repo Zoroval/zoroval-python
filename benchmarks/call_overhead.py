@@ -256,7 +256,7 @@ def main() -> None:
         out = _row(kind, mode, label, int(port))
         if mode != "bare":
             import zoroval
-            status = zoroval.shutdown(10)
+            status = zoroval.shutdown(30)
             out["sent"], out["dropped"], out["failed"] = (
                 status["spans_exported"], status["spans_dropped"], status["spans_failed"])
             out["errors"] = sum(status[name] for name in ("internal_errors", "redact_errors", "unserializable_fields"))

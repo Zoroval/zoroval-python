@@ -643,7 +643,7 @@ def test_a_flush_spends_its_time_working_where_short_breaks_take_long(monkeypatc
 
     monkeypatch.setattr(_deferred, "time", SimpleNamespace(perf_counter=lambda: clock[0], sleep=sleep))
     monkeypatch.setattr(_deferred, "_pace", _deferred._Pace())
-    _deferred.set_pace(lambda: True)
+    _deferred.set_pace(lambda: _deferred.AWAITED)
     for _ in range(10_000):
         clock[0] += 0.0001   # one second of work
         _deferred.breathe()

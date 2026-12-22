@@ -27,7 +27,7 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
 from . import _context
 from ._config import Config
-from ._deferred import Deferred, breathe, set_pace, start_slice
+from ._deferred import AWAITED, HURRIED, RELAXED, Deferred, breathe, set_pace, start_slice
 from ._json import apply_redact
 from ._transport import WIRE_MARGIN, Transport, uuid7
 from ._util import COUNTERS, internal_error, log_once, logger
@@ -493,9 +493,11 @@ class ZorovalSpanProcessor(SpanProcessor):
                     return batch
                 waited = False
 
-    def _in_a_hurry(self) -> bool:
-        """Someone waits for the queue, or it is filling up: take only the shortest breaks."""
-        return self._flush_waiters > 0 or self._stopping or self._queue_bytes > self.cfg.max_queue_bytes // 4
+    def _hurry(self) -> int:
+        """Does someone wait for the queue, or is it filling up?"""
+        if self._flush_waiters > 0 or self._stopping:
+            return AWAITED
+        return HURRIED if self._queue_bytes > self.cfg.max_queue_bytes // 4 else RELAXED
 
     def _finish_content(self, batch: _Batch) -> bool:
         """Build, redact and serialize the content of a batch, once per span. False: out of time."""
@@ -525,7 +527,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         return complete
 
     def _run(self) -> None:
-        set_pace(self._in_a_hurry)
+        set_pace(self._hurry)
         while True:
             batch = self._next_batch()
             if batch is None:

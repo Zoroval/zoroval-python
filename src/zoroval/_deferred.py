@@ -212,15 +212,15 @@ class Deferred:
 SLICE_S = 0.0005
 MAX_PAUSE_S = 0.01     # never longer: a flush or the process exit may be waiting
 HANDOVER_S = 0.00005   # in a hurry: just long enough for a waiting thread to take over
-# Some systems turn that into milliseconds (coarse timers, a throttled process). In a hurry the next slice
-# is then longer, so that most of the time is still spent working. Python makes a busy thread give way
-# after 5 ms anyway.
+# Some systems turn that into milliseconds (coarse timers, a throttled process). While a flush or the exit
+# waits, the next slice is then longer, so that most of the time is still spent working. Python makes a busy
+# thread give way after 5 ms anyway.
 WORK_PER_PAUSE = 4
 MAX_SLICE_S = 0.05
 
 
 class _Pace(threading.local):
-    hurry: Optional[Callable[[], bool]] = None    # None: not the export thread
+    hurry: Optional[Callable[[], int]] = None     # None: not the export thread
     since = 0.0
     pause = 0.0                                   # how long the last short break really took
 
@@ -228,8 +228,12 @@ class _Pace(threading.local):
 _pace = _Pace()
 
 
-def set_pace(hurry: Callable[[], bool]) -> None:
-    """Called by the export thread. `hurry()` is True when finishing soon matters more (a flush)."""
+RELAXED, HURRIED, AWAITED = 0, 1, 2
+
+
+def set_pace(hurry: Callable[[], int]) -> None:
+    """Called by the export thread. `hurry()`: RELAXED, HURRIED (the queue fills up: only short breaks) or
+    AWAITED (a flush or the exit waits for this work)."""
     _pace.hurry = hurry
     _pace.since = time.perf_counter()
 
@@ -251,12 +255,10 @@ def breathe() -> None:
     spent = time.perf_counter() - _pace.since
     if spent < SLICE_S:
         return
-    if not hurry():
-        time.sleep(min(spent, MAX_PAUSE_S))
-        _pace.pause = 0.0
-        _pace.since = time.perf_counter()
-    elif spent >= min(_pace.pause * WORK_PER_PAUSE, MAX_SLICE_S):
-        begun = time.perf_counter()
-        time.sleep(HANDOVER_S)
-        _pace.since = time.perf_counter()
-        _pace.pause = _pace.since - begun
+    level = hurry()
+    if level == AWAITED and spent < min(_pace.pause * WORK_PER_PAUSE, MAX_SLICE_S):
+        return
+    begun = time.perf_counter()
+    time.sleep(HANDOVER_S if level else min(spent, MAX_PAUSE_S))
+    _pace.since = time.perf_counter()
+    _pace.pause = _pace.since - begun if level else 0.0
