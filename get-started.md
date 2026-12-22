@@ -9,8 +9,8 @@ You are helping a developer send their LLM app's traces to Zoroval. Follow these
 - Show a diff before every edit and wait for the developer's yes.
 - Get authorization before changing deploy files, CI, hosting settings, secrets managers or Collector config.
 - Do not commit. Keep a list of changed files for rollback.
-- If the prompt gave a `ZOROVAL_SETUP` value, keep it set for every `zoroval` command you run (`npx zoroval` too).
-- Do not turn on redaction yourself. Ask the developer about it only if the code handles payments, health data or government IDs (Aadhaar, PAN, passport). The built-in is `zoroval.init(redact="basic")` in Python and `zoroval.init({ redact: "basic" })` in TypeScript; add it only after their yes.
+- If the prompt gave a `ZOROVAL_SETUP` value, keep it set for every `zoroval` command you run (`npx zoroval` and `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest` too).
+- Do not turn on redaction yourself. Ask the developer about it only if the code handles payments, health data or government IDs (Aadhaar, PAN, passport). The built-in is `zoroval.init(redact="basic")` in Python, `zoroval.init({ redact: "basic" })` in TypeScript and `zoroval.Init(zoroval.WithBasicRedaction())` in Go; add it only after their yes.
 
 ## Which SDK
 
@@ -18,8 +18,9 @@ Use the SDK for the language of the code that calls the model. Do not choose by 
 
 - Python code calls OpenAI or Anthropic: follow **Steps (Python)**.
 - TypeScript or JavaScript code calls OpenAI (the `openai` package or `fetch`): follow **Steps (TypeScript)**. The npm package wraps OpenAI.
+- Go code calls OpenAI (`openai-go` or `go-openai`), Anthropic (`anthropic-sdk-go`), Gemini (`google.golang.org/genai`) or compatible `net/http` endpoints: follow **Steps (Go)**. Module: `github.com/zoroval/zoroval-go` (repo: https://github.com/Zoroval/zoroval-go).
 - The Vercel AI SDK (`ai`), or TypeScript or JavaScript code that calls another provider (for example Anthropic): use case 6 of the setup skill, the OpenTelemetry route. It needs no SDK.
-- Both languages: set up each service with its own SDK, one after the other. Do not install Python for a TypeScript service, or Node packages for a Python one.
+- Multiple languages: set up each service with its own SDK, one after the other. Do not install Python for a TypeScript or Go service, or Node packages for a Python or Go one.
 
 ## Steps (Python)
 
@@ -47,6 +48,26 @@ Use the SDK for the language of the code that calls the model. Do not choose by 
 5. If no local key is configured, run `npx zoroval login`. With a `ZOROVAL_SETUP` value it connects on its own. Without one, ask the developer to open the printed link, sign in, check the code and approve. The key goes into a git-ignored file with mode 600: `.dev.vars` for a Worker, `.env.local` for Next.js, `.env` otherwise. If that file is not git-ignored, the command refuses: show the `.gitignore` diff, get a yes, run it again.
 6. Run `npx zoroval doctor` and confirm the connection checks pass: `key`, `gateway`, `test trace`, `test trace processed` and `grouping`, and for Cloudflare Workers no `worker context` warning. Setup is complete once the test trace passes. Zoroval opens the project as Pending and switches it to Connected when the app sends its first real trace, which happens when the developer runs or deploys the app. Do not wait for app traffic. Optional, only if the app is already running locally (`wrangler dev`, `next dev` or your start command) and the developer wants to try it now: send two messages in one chat and check the trace in Zoroval.
 7. Report the changed files, what doctor proved, and the rollback: restore the files and run `npx zoroval logout`.
+
+## Steps (Go)
+
+Use `github.com/zoroval/zoroval-go` (Go 1.22+, standard library only; repo: https://github.com/Zoroval/zoroval-go).
+
+1. Install the module in the service's `go.mod`: `go get github.com/zoroval/zoroval-go`.
+2. Run `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest detect --json`. It reports `cases`, `llm_calls`, `clients`, `chat_id_candidates`, `entry_points`, `env`, `warnings` and `plan`. It never prints values.
+3. Show the developer a short plan from the detect output. Ask which variable is the chat or conversation id if it is unclear.
+4. Make the edits, each after a diff and a yes:
+   - Call `zoroval.Init()` once at startup, after the env file is loaded and before the first model call. Go does not read `.env` by itself: if the app has no other loader, add one that ignores a missing file (for example `_ = godotenv.Load()` from `github.com/joho/godotenv`) so `ZOROVAL_INGEST_KEY` is set locally; production gets the key from the host.
+   - Connect the model client:
+     - `openai-go` or `anthropic-sdk-go`: pass `option.WithMiddleware(zoroval.Middleware())` to `NewClient`.
+     - `go-openai`: set `cfg.HTTPClient = &http.Client{Transport: zoroval.Transport(nil)}` on `openai.DefaultConfig` and make the client with `openai.NewClientWithConfig(cfg)`.
+     - `google.golang.org/genai` (Gemini API): set `HTTPClient: &http.Client{Transport: zoroval.Transport(nil)}` in `genai.ClientConfig`. On Vertex AI, also call `config.UseDefaultCredentials()` before `genai.NewClient(ctx, config)`, because Google sign-in is not automatic with a custom HTTP client.
+     - Plain `net/http` calls: use `&http.Client{Transport: zoroval.Transport(nil)}`, or wrap an existing transport with `zoroval.Transport(base)`.
+   - For chat apps: attach the conversation and turn to `ctx`, pass that `ctx` to the model call, and end the turn: `ctx = zoroval.Conversation(ctx, chatID, zoroval.User(userID))`, `ctx, turn := zoroval.StartTurn(ctx, text)`, `defer turn.End()`, then `turn.SetOutput(answer)` (or `turn.SetError(err)` on failure). For non-chat runs, use `zoroval.StartTrace(ctx, name)`, `zoroval.StartStep(ctx, name)` and `zoroval.StartTool(ctx, name, arguments)`.
+   - Stop cleanly: Go does not run `defer` when a process is stopped by a signal. Catch `os.Interrupt` and `syscall.SIGTERM` with `signal.NotifyContext`, call `server.Shutdown(wait)`, and then call `zoroval.Shutdown(wait)` with a fresh timeout context (it waits at most 5 seconds). In serverless handlers, call `zoroval.Flush(ctx)` before returning.
+5. If no local key is configured, run `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest login`. With a `ZOROVAL_SETUP` value it connects on its own. Without one, ask the developer to open the printed link, sign in, check the code and approve. The key goes into the git-ignored `.env` with mode 600 (override with `--env-file` or `--file`, and pick a service folder with `--root`). If `.env` is not git-ignored, the command refuses: show the `.gitignore` diff, get a yes, run it again.
+6. Run `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest doctor` and confirm the required checks pass: `key`, `gateway`, `test trace`, `test trace processed` and `grouping`. (`key loading` warns when the key is in `.env` rather than the shell environment, and `first trace received` warns until the app sends its first real trace.) Setup is complete once the test trace passes. Zoroval opens the project as Pending and switches it to Connected when the app sends its first real trace, which happens when the developer runs or deploys the app. Do not wait for app traffic.
+7. Report the changed files, what doctor proved, and the rollback: restore the files and run `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest logout`.
 
 ## Production
 
