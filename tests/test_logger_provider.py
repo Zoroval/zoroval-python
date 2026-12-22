@@ -10,13 +10,22 @@ import textwrap
 PRELUDE = """
 import zoroval
 from zoroval import _state
-from opentelemetry._logs import get_logger_provider, set_logger_provider
-from opentelemetry.sdk._logs import LoggerProvider
-from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
 try:
-    from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter as Mem
-except ImportError:
-    from opentelemetry.sdk._logs.export import InMemoryLogExporter as Mem
+    from opentelemetry.logs import LogRecord, get_logger_provider, set_logger_provider
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter as Mem, SimpleLogRecordProcessor
+except ImportError:  # before OpenTelemetry 1.46
+    from opentelemetry._logs import get_logger_provider, set_logger_provider
+    from opentelemetry.sdk._logs import LoggerProvider
+    from opentelemetry.sdk._logs.export import SimpleLogRecordProcessor
+    try:
+        from opentelemetry.sdk._logs import LogRecord
+    except ImportError:
+        from opentelemetry._logs import LogRecord
+    try:
+        from opentelemetry.sdk._logs.export import InMemoryLogRecordExporter as Mem
+    except ImportError:
+        from opentelemetry.sdk._logs.export import InMemoryLogExporter as Mem
 KEY = "zv_ingest_abcdefghijkl_" + "x" * 30
 def init(**kw):
     return zoroval.init(api_key=KEY, ingest_url="http://127.0.0.1:9", instrument=False, **kw)
@@ -55,6 +64,8 @@ def test_app_provider_set_after_init_keeps_its_exporter():
     set_logger_provider(theirs)
     assert get_logger_provider() is ours
     assert theirs._multi_log_record_processor in processors(ours)
+    ours.get_logger("app").emit(LogRecord(timestamp=1, body="hello"))
+    assert [item.log_record.body for item in mem.get_finished_logs()] == ["hello"]
     zoroval.shutdown(0.5)
     print("OK")
     """)

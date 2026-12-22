@@ -341,7 +341,7 @@ class Transport:
         return request.SerializeToString()
 
     def encode_logs(self, records: Sequence[Any]) -> bytes:
-        from opentelemetry.exporter.otlp.proto.common._log_encoder import encode_logs
+        from ._otel_logs import encode_logs
 
         request = encode_logs(records)
         self.patch_resources(request.resource_logs)
