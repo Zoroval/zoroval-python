@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
 
 - Fixed: with OpenTelemetry 1.46 or newer, an app that set its own LoggerProvider after `zoroval.init()` was refused and its log exporters received nothing. They receive log records again, as with older versions.
 
