@@ -11,7 +11,7 @@ import functools
 import json
 from typing import Any, Optional
 
-from .. import _json
+from .. import _context, _json
 from .._deferred import breathe
 from .._util import internal_error
 from ._common import (MARK, AsyncStream, Generation, SyncStream, client_host, foreign_wrapper, get, given,
@@ -144,7 +144,8 @@ def _start(resource: Any, kwargs: dict, stream: Optional[bool] = None) -> Genera
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             attrs[name] = value
     if get(kwargs, "stop_sequences"):
-        attrs["gen_ai.request.stop_sequences"] = [str(s) for s in get(kwargs, "stop_sequences")]
+        attrs["gen_ai.request.stop_sequences"] = [
+            _context.scrub_text(str(s)) for s in get(kwargs, "stop_sequences")]
     gen = Generation(provider=_provider_name(resource), model=get(kwargs, "model"), request_attributes=attrs)
     if gen.active:
         system = get(kwargs, "system")

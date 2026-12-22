@@ -74,7 +74,8 @@ def _request_attributes(resource: Any, kwargs: dict) -> dict[str, Any]:
             attrs[name] = value
     stop = get(kwargs, "stop")
     if stop:
-        attrs["gen_ai.request.stop_sequences"] = [stop] if isinstance(stop, str) else [str(s) for s in stop]
+        attrs["gen_ai.request.stop_sequences"] = [
+            _context.scrub_text(str(s)) for s in ([stop] if isinstance(stop, str) else stop)]
     return attrs
 
 
@@ -474,7 +475,8 @@ def _responses_finish(gen: Generation, response: Any, error: Optional[BaseExcept
         gen.set("error.type", str(get(err, "code") or "response_failed"))
         from opentelemetry.trace import Status, StatusCode
         if gen.span is not None:
-            gen.span.set_status(Status(StatusCode.ERROR, str(get(err, "message") or "response failed")[:32768]))
+            gen.span.set_status(Status(
+                StatusCode.ERROR, _context.scrub_text(str(get(err, "message") or "response failed")[:32768])))
     gen.finish(response_id=get(response, "id"), model=get(response, "model"),
                finish_reasons=[reason] if reason else [], output_messages=outputs, tool_calls=calls,
                usage=_responses_usage(get(response, "usage")), error=error)
@@ -517,7 +519,8 @@ class _ResponsesStreamState:
             messages = [{"role": "assistant", "parts": [text_part("".join(self.text))]}]
         if self.error is not None and error is None and self.gen.span is not None:
             from opentelemetry.trace import Status, StatusCode
-            self.gen.span.set_status(Status(StatusCode.ERROR, str(get(self.error, "message") or "stream error")))
+            self.gen.span.set_status(Status(
+                StatusCode.ERROR, _context.scrub_text(str(get(self.error, "message") or "stream error")[:32768])))
         outputs = list(messages) or [{"role": "assistant", "parts": []}]
         outputs[-1] = dict(outputs[-1], finish_reason="incomplete")
         self.gen.finish(response_id=self.id, model=self.model, finish_reasons=["incomplete"],

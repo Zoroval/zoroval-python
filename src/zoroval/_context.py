@@ -21,7 +21,7 @@ from opentelemetry import context as otel_context
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
-from . import _json, _redact, _state
+from . import _json, _state
 from ._util import COUNTERS, internal_error, log_once
 
 MAX_CONVERSATION_ID = 256
@@ -130,17 +130,18 @@ def set_content(span: Any, key: str, value: Any, *, limit: Optional[int] = None,
     def content(raw: Any, cfg: Any) -> _json.Captured:
         return _json.capture(build(raw) if build else raw, redact=cfg.redact, limit=limit or cfg.max_content_bytes)
 
-    set_field(span, key, value, content)
+    set_field(span, key, value, content, request=build is not None)
 
 
-def set_field(span: Any, key: str, value: Any, capture: Callable[[Any, Any], _json.Captured]) -> None:
+def set_field(span: Any, key: str, value: Any, capture: Callable[[Any, Any], _json.Captured], *,
+              request: bool = False) -> None:
     """Put `capture(value, cfg)` on the span: on the export thread when only Zoroval reads the span,
     at once when the app's own exporters read it too (see ZorovalSpanProcessor.deferred)."""
     state = _state.get()
     if state is None:
         return
     deferred = state.processor.deferred(span)
-    if deferred is not None and deferred.add(key, value, capture, state.cfg):
+    if deferred is not None and deferred.add(key, value, capture, state.cfg, request):
         return
     _write(span, key, capture(value, state.cfg))
 
@@ -181,12 +182,9 @@ def set_metadata_attr(span: Any, metadata: Optional[dict]) -> None:
 
 
 def _metadata_field(metadata: Any, cfg: Any) -> _json.Captured:
-    if (cfg.redact_mode or "").startswith("basic"):
-        try:
-            metadata = _redact.redact_value(metadata)
-        except Exception:  # noqa: BLE001  (cannot scan: send nothing rather than raw values)
-            COUNTERS.add("redact_errors")
-            return _json.Captured(None, False, 0)
+    metadata, _, ok = _json.apply_redact(cfg.redact, metadata)
+    if not ok:
+        return _json.Captured(None, False, 0)   # send nothing rather than raw values
     text, cut = _json.fit(_json.dumps(metadata), cfg.max_metadata_bytes)
     return _json.Captured(text, False, cut)
 
@@ -219,19 +217,15 @@ def root_attributes(user_id: Optional[str], tags: Optional[Sequence[str]]) -> di
     return attrs
 
 
-def builtin_on() -> bool:
-    state = _state.get()
-    return state is not None and (state.cfg.redact_mode or "").startswith("basic")
-
-
 def scrub_text(text: str) -> str:
-    """Built-in rules on free text the redact hook does not see (error messages, stacks)."""
-    if not builtin_on():
-        return text
+    """The redact hook on short text outside the content fields: error messages, stacks, stop sequences."""
+    state = _state.get()
+    value, _, ok = _json.apply_redact(state.cfg.redact if state is not None else None, text)
+    if not ok:
+        return "[not sent: redaction failed]"
     try:
-        return _redact.redact_text(text)
+        return value if isinstance(value, str) else _json.dumps(value)
     except Exception:  # noqa: BLE001
-        COUNTERS.add("redact_errors")
         return "[not sent: redaction failed]"
 
 
@@ -399,7 +393,7 @@ class Observation:
             if isinstance(error, BaseException):
                 record_error(self.span, error)
             else:
-                self.span.set_status(Status(StatusCode.ERROR, str(error)[:32768]))
+                self.span.set_status(Status(StatusCode.ERROR, scrub_text(str(error)[:32768])))
         except Exception as inner:  # noqa: BLE001
             internal_error("set_error", inner)
 

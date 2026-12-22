@@ -139,8 +139,7 @@ def test_sends_what_the_inline_path_sends(app, options):
         assert not deferred
     elif options.get("redact"):
         assert deferred["chat m"]["zoroval.redacted"] is True
-        if options["redact"] is not boom:   # a function alone does not see metadata
-            assert SECRET not in json.dumps(deferred)
+        assert SECRET not in json.dumps(deferred)
 
 
 def test_the_app_can_change_its_messages_after_the_call(app):
@@ -280,6 +279,73 @@ def test_snapshot_refuses_a_loop():
     loop.append(loop)
     with pytest.raises(_deferred.CannotSnapshot):
         _deferred.snapshot(loop)
+
+
+def test_a_large_object_that_holds_itself_is_not_copied_a_hundred_times():
+    loop = {"items": [{"id": i} for i in range(20_000)]}
+    loop["self"] = loop
+    begin = time.monotonic()
+    with pytest.raises(_deferred.CannotSnapshot):
+        _deferred.snapshot(loop)
+    assert time.monotonic() - begin < 0.5
+
+
+def test_the_same_object_twice_is_not_a_loop():
+    part = {"text": "a"}
+    assert _deferred.snapshot([part, part])[0] == [part, part]
+
+
+def test_inline_media_is_not_kept_and_is_recorded_as_before(app):
+    data = "A" * 3_000_000
+    kept = 'see {"url": "data:image/png;base64,' + "B" * 400 + '"}'
+    openai_kwargs = {"model": "m", "messages": [{"role": "user", "content": [
+        {"type": "text", "text": kept},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + data}},
+        {"type": "input_audio", "input_audio": {"data": data, "format": "wav"}},
+        {"type": "file", "file": {"file_data": "data:application/pdf;base64," + data}}]}]}
+    claude_kwargs = {"model": "c", "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}]}]}
+    results = []
+    for own in (True, False):
+        started = app(own=own, max_queue_bytes=100_000)
+        before = zoroval.status()["spans_dropped"]
+        openai_integration._chat_start(CLIENT, openai_kwargs).finish()
+        anthropic_integration._start(CLIENT, claude_kwargs).finish()
+        assert zoroval.status()["spans_dropped"] == before
+        results.append(started.sent())
+        zoroval.shutdown(0.5)
+    assert results[0] == results[1]
+    parts = json.loads(results[0]["chat m"]["gen_ai.input.messages"])[0]["parts"]
+    assert parts[0]["content"] == kept
+    assert [p["content"] for p in parts[1:]] == ["[image omitted]", "[audio omitted]", "[file omitted]"]
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["deferred", "inline"])
+@pytest.mark.parametrize("redact", ["basic", lambda v: json.loads(json.dumps(v).replace(SECRET, "[EMAIL]"))],
+                         ids=["basic", "function"])
+def test_redaction_covers_errors_stop_sequences_and_metadata(app, own, redact):
+    seen = Seen()
+    started = app(own=own, redact=redact, processors=() if own else [seen])
+    statuses = []
+    with zoroval.turn("turn", metadata={"mail": SECRET}) as turn:
+        gen = openai_integration._responses_start(CLIENT, {"model": "r", "input": "x", "stop": SECRET})
+        openai_integration._responses_finish(gen, {"status": "failed", "error": {"message": f"bad {SECRET}"}, "output": []})
+        statuses.append(gen.span.status.description)
+        gen = openai_integration._chat_start(CLIENT, {"model": "m", "messages": [], "stop": [SECRET]})
+        gen.fail(ValueError(f"no {SECRET}"))
+        statuses += [gen.span.status.description, str(gen.span.events[0].attributes)]
+        gen = anthropic_integration._start(CLIENT, {"model": "c", "messages": [], "stop_sequences": [SECRET]})
+        state = openai_integration._ResponsesStreamState(gen)
+        state.observe({"type": "error", "message": f"cut {SECRET}"})
+        state.finish(None)
+        statuses.append(gen.span.status.description)
+        turn.set_error(f"failed for {SECRET}")
+        statuses.append(turn.span.status.description)
+    assert all("[EMAIL]" in text and SECRET not in text for text in statuses), statuses
+    spans = started.sent()
+    assert SECRET not in json.dumps(spans) and len(spans) == 4
+    for name in ("chat r", "chat m", "chat c"):
+        assert spans[name]["gen_ai.request.stop_sequences"] == ["[EMAIL]"]
 
 
 def test_queue_limit_counts_content_that_is_still_raw(app):

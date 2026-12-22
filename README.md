@@ -117,7 +117,7 @@ It does not find names, addresses, health details, bank account or UPI IDs, land
 
 **Your own function:** `zoroval.init(redact=fn)` passes each prompt, output and tool call through `fn`. To use both, `zoroval.init(redact=["basic", fn])`: the built-in runs first and `fn` gets its output. If `fn` raises or returns `None`, that field is dropped, never sent raw.
 
-- Redaction also covers the standard prompt and output fields of other tools' spans. The built-in also cleans metadata and error messages. User ids, conversation ids, tags and span names are sent as you set them.
+- Redaction also covers the standard prompt and output fields of other tools' spans. Both the built-in and your own function also cover metadata, error messages and stop sequences; your function gets a string for each error message and stop sequence. User ids, conversation ids, tags and span names are sent as you set them.
 - While redaction is on, GenAI log events are not sent.
 - Redaction runs in your process, normally on a background thread. The built-in needs 10 to 15 ms of processor time per 100 KB of text on a laptop, and none when it is off. See [Speed](#speed).
 - Your own function also runs on that thread. It sees the context variables of the call, but not its thread-local values.

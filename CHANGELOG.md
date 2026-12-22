@@ -7,6 +7,7 @@
 - Redaction of other tools' spans runs on the export thread.
 - A `redact` function now runs on the export thread, with the context variables of the call. Values it keeps in thread-local storage are not visible there.
 - When large prompts arrive faster than they can be redacted, the oldest traces are dropped and counted in `spans_dropped`. Before, the app's calls were slowed instead.
+- `redact` now also covers the error message of a failed Responses reply, `set_error("text")` and stop sequences. Your own `redact` function now also gets metadata and error messages, as the built-in did.
 - Fixed: when an app's first calls ended at the same moment on several threads, more than one export thread could start, and `flush()` or `shutdown()` could return before every trace was sent.
 - `benchmarks/call_overhead.py` measures what the SDK adds to a call.
 

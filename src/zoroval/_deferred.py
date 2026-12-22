@@ -34,52 +34,97 @@ class CannotSnapshot(Exception):
     """A type this module does not know how to copy safely. The caller captures it at once instead."""
 
 
-def snapshot(value: Any) -> tuple[Any, int]:
-    """(a copy the app cannot change, about how many characters it holds)."""
-    size = [0]
-    return _copy(value, size, 0), size[0]
+# What stands in for a long inline image, audio clip or file. The mappers turn it into their placeholder.
+_MEDIA = "data:[omitted]"
+_MIN_MEDIA = 256
 
 
-def _copy(value: Any, size: list[int], depth: int) -> Any:
-    kind = type(value)
-    if kind is str:
-        size[0] += len(value)
-        return value
-    if kind in _FIXED:
-        size[0] += 8
-        return value
-    if depth > MAX_DEPTH:
-        raise CannotSnapshot("nested too deep")
-    if kind is dict:
+def _is_media(key: Any, value: str, holder: dict) -> bool:
+    """Fields of a provider request that hold inline media: data URLs, and base64 beside a type or a format."""
+    if key == "data":
+        return holder.get("type") == "base64" or isinstance(holder.get("format"), str)
+    if key == "result":
+        return holder.get("type") == "image_generation_call"
+    return key == "file_data" or (key in ("url", "image_url") and value.startswith("data:"))
+
+
+def snapshot(value: Any, *, request: bool = False) -> tuple[Any, int]:
+    """(a copy the app cannot change, about how many characters it holds). `request`: part of a provider
+    request. Its inline media is never recorded, so it is left out and not kept in memory."""
+    walk = _Walk(request)
+    return walk.copy(value), walk.size
+
+
+class _Walk:
+    __slots__ = ("size", "request", "_path")
+
+    def __init__(self, request: bool) -> None:
+        self.size = 0
+        self.request = request
+        self._path: set[int] = set()   # ids of the containers around the current value
+
+    def copy(self, value: Any) -> Any:
+        kind = type(value)
+        if kind is str:
+            self.size += len(value)
+            return value
+        if kind is dict:
+            return self._dict(value)
+        if kind in _FIXED:
+            self.size += 8
+            return value
+        if kind is list:
+            self._enter(value)
+            out: Any = [self.copy(item) for item in value]
+        elif kind is tuple:
+            self._enter(value)
+            out = tuple([self.copy(item) for item in value])
+        elif isinstance(value, enum.Enum) or kind.__name__ in NOT_GIVEN_NAMES:
+            return value
+        elif hasattr(kind, "__pydantic_serializer__") and hasattr(kind, "__pydantic_fields_set__"):
+            self._enter(value)
+            out = _copy_model(value, kind, self)
+        else:
+            raise CannotSnapshot(kind.__name__)
+        self._path.discard(id(value))
+        return out
+
+    def _enter(self, holder: Any) -> None:
+        path = self._path
+        if id(holder) in path or len(path) > MAX_DEPTH:
+            raise CannotSnapshot("holds itself, or is nested too deep")
+        path.add(id(holder))
+
+    def _dict(self, value: dict) -> dict:
         out = {}
+        size, entered = 0, False
         for key, item in value.items():
             if type(key) is not str and type(key) not in _FIXED:
                 raise CannotSnapshot(type(key).__name__)
             if type(item) is str:
-                size[0] += len(item) + 8
+                if self.request and len(item) >= _MIN_MEDIA and _is_media(key, item, value):
+                    item = _MEDIA
+                size += len(item) + 8
                 out[key] = item
             else:
-                out[key] = _copy(item, size, depth + 1)
+                if not entered:   # most dicts hold only text: those need no loop check
+                    self._enter(value)
+                    entered = True
+                out[key] = self.copy(item)
+        if entered:
+            self._path.discard(id(value))
+        self.size += size
         return out
-    if kind is list:
-        return [_copy(item, size, depth + 1) for item in value]
-    if kind is tuple:
-        return tuple([_copy(item, size, depth + 1) for item in value])
-    if isinstance(value, enum.Enum) or kind.__name__ in NOT_GIVEN_NAMES:
-        return value
-    if hasattr(kind, "__pydantic_serializer__") and hasattr(kind, "__pydantic_fields_set__"):
-        return _copy_model(value, kind, size, depth)
-    raise CannotSnapshot(kind.__name__)
 
 
-def _copy_model(value: Any, kind: type, size: list[int], depth: int) -> Any:
+def _copy_model(value: Any, kind: type, walk: _Walk) -> Any:
     """What pydantic's own model copy does, with the field values copied too."""
     extra = getattr(value, "__pydantic_extra__", None)
     private = getattr(value, "__pydantic_private__", None)
     new = kind.__new__(kind)
     set_ = object.__setattr__
-    set_(new, "__dict__", _copy(dict(value.__dict__), size, depth + 1))
-    set_(new, "__pydantic_extra__", None if extra is None else _copy(dict(extra), size, depth + 1))
+    set_(new, "__dict__", walk.copy(dict(value.__dict__)))
+    set_(new, "__pydantic_extra__", None if extra is None else walk.copy(dict(extra)))
     set_(new, "__pydantic_fields_set__", set(value.__pydantic_fields_set__))
     set_(new, "__pydantic_private__", None if private is None else dict(private))
     return new
@@ -99,11 +144,11 @@ class Deferred:
     def size(self) -> int:
         return sum(field[3] for field in list(self._fields.values()))
 
-    def add(self, key: str, value: Any, capture: Callable[[Any, Any], Any], cfg: Any) -> bool:
+    def add(self, key: str, value: Any, capture: Callable[[Any, Any], Any], cfg: Any, request: bool) -> bool:
         """Take a snapshot of `value` for attribute `key`. False: capture it now, it cannot be copied."""
         self._fields.pop(key, None)   # set twice: the last value wins
         try:
-            value, size = snapshot(value)
+            value, size = snapshot(value, request=request)
         except Exception:  # noqa: BLE001  (unknown type, or changed by another thread meanwhile)
             return False
         # The developer's redact function may read context variables (request, tenant) of the call.
