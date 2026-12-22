@@ -1,0 +1,290 @@
+"""Content is processed on the export thread when only Zoroval reads the spans. What is sent must be what
+the inline path sends, a frozen export thread must not hold a call, and no one may see raw content."""
+
+import contextvars
+import dataclasses
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+import zstandard
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from opentelemetry.sdk.trace import SpanLimits, SpanProcessor, TracerProvider
+
+import zoroval
+from zoroval import _deferred, _json, _setup, _state
+from zoroval._transport import SendResult
+from zoroval.integrations import anthropic as anthropic_integration
+from zoroval.integrations import openai as openai_integration
+
+KEY = "zv_ingest_abcdefghijkl_" + "x" * 30
+SECRET = "priya@example.com"
+
+
+class Seen(SpanProcessor):
+    """The app's own exporter: keeps what each span holds when it ends."""
+
+    def __init__(self):
+        self.spans = {}
+
+    def on_end(self, span):
+        self.spans[span.name] = dict(span.attributes)
+
+
+def _plain(value):
+    kind = value.WhichOneof("value")
+    return [_plain(v) for v in value.array_value.values] if kind == "array_value" else getattr(value, kind)
+
+
+class App:
+    def __init__(self, monkeypatch, own, processors=(), limits=None, **options):
+        self.provider = TracerProvider(span_limits=limits)
+        for processor in processors:
+            self.provider.add_span_processor(processor)
+        if own:
+            monkeypatch.setattr(_setup, "_own_tracer_provider", self.provider)
+        assert zoroval.init(api_key=KEY, ingest_url="http://127.0.0.1:9", tracer_provider=self.provider,
+                            instrument=False, **options)
+        self.bodies = []
+        monkeypatch.setattr(_state.get().transport, "send", self._send)
+
+    def _send(self, url, body, **kwargs):
+        self.bodies.append(body)
+        return SendResult(True, 200)
+
+    def sent(self):
+        """Attributes of every span on the wire, by span name."""
+        assert zoroval.flush(5)
+        out = {}
+        for body in self.bodies:
+            request = ExportTraceServiceRequest.FromString(zstandard.ZstdDecompressor().decompress(body))
+            for rs in request.resource_spans:
+                for ss in rs.scope_spans:
+                    for span in ss.spans:
+                        out[span.name] = {kv.key: _plain(kv.value) for kv in span.attributes}
+        return out
+
+
+@pytest.fixture
+def app(monkeypatch):
+    def start(own=True, **options):
+        return App(monkeypatch, own, **options)
+    yield start
+    zoroval.shutdown(0.5)
+
+
+CLIENT = SimpleNamespace(_client=SimpleNamespace(base_url=SimpleNamespace(host="api.openai.com", port=None)))
+TOOLS = [{"type": "function", "function": {"name": "pay", "parameters": {"type": "object"}}}]
+
+
+def chat_kwargs():
+    return {"model": "m", "tools": TOOLS, "messages": [
+        {"role": "system", "content": "Be kind."},
+        {"role": "user", "content": [{"type": "text", "text": f"I am {SECRET} नमस्ते"},
+                                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]},
+        {"role": "assistant", "content": None,
+         "tool_calls": [{"id": "c0", "function": {"name": "pay", "arguments": f'{{"to":"{SECRET}"}}'}}]},
+        {"role": "tool", "tool_call_id": "c0", "content": [{"type": "text", "text": "paid " + "y" * 3000}]}]}
+
+
+def chat_reply():
+    return {"id": "r1", "model": "m-1", "usage": {"prompt_tokens": 3, "completion_tokens": 2}, "choices": [
+        {"finish_reason": "tool_calls", "message": {"content": f"Mailing {SECRET}", "tool_calls": [
+            {"id": "c1", "function": {"name": "pay", "arguments": f'{{"to":"{SECRET}"}}'}}]}}]}
+
+
+def run_chat():
+    with zoroval.conversation("chat-1"):
+        with zoroval.turn("turn", input={"text": SECRET}, metadata={"mail": SECRET}) as turn:
+            gen = openai_integration._chat_start(CLIENT, chat_kwargs())
+            openai_integration._chat_finish(gen, chat_reply())
+            turn.set_output(("done", SECRET))
+    return gen
+
+
+def run_claude():
+    gen = anthropic_integration._start(CLIENT, {
+        "model": "c", "system": f"Help {SECRET}", "tools": [{"name": "pay", "input_schema": {}}],
+        "messages": [{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t0", "content": SECRET}]}]})
+    anthropic_integration._finish(gen, {"id": "m1", "stop_reason": "tool_use", "content": [
+        {"type": "tool_use", "id": "t1", "name": "pay", "input": {"to": SECRET, "n": 1.5}}]})
+    return gen
+
+
+def boom(value):
+    raise RuntimeError("no")
+
+
+@pytest.mark.parametrize("options", [
+    {}, {"redact": "basic"}, {"redact": boom}, {"redact": ["basic", lambda v: v]},
+    {"max_content_bytes": 900}, {"redact": "basic", "max_content_bytes": 900}, {"sample_rate": 0.0}],
+    ids=["off", "basic", "raises", "basic+fn", "cut", "basic+cut", "sampled-out"])
+def test_sends_what_the_inline_path_sends(app, options):
+    results = []
+    for own in (True, False):
+        started = app(own=own, **options)
+        gens = [run_chat(), run_claude()]
+        assert bool(_state.get().processor._only_reader()) is own
+        assert ("gen_ai.input.messages" in gens[0].span.attributes) is (not own and options.get("redact") is not boom)
+        results.append(started.sent())
+        zoroval.shutdown(0.5)
+    deferred, inline = results
+    assert deferred == inline
+    if options.get("sample_rate") == 0.0:
+        assert not deferred
+    elif options.get("redact"):
+        assert deferred["chat m"]["zoroval.redacted"] is True
+        if options["redact"] is not boom:   # a function alone does not see metadata
+            assert SECRET not in json.dumps(deferred)
+
+
+def test_the_app_can_change_its_messages_after_the_call(app):
+    started = app()
+    kwargs, reply = chat_kwargs(), chat_reply()
+    gen = openai_integration._chat_start(CLIENT, kwargs)
+    kwargs["messages"][0]["content"] = "changed"
+    kwargs["messages"][1]["content"][0]["text"] = "changed"
+    kwargs["messages"].clear()
+    openai_integration._chat_finish(gen, reply)
+    reply["choices"][0]["message"]["content"] = "changed"
+    attrs = started.sent()["chat m"]
+    messages = json.loads(attrs["gen_ai.input.messages"])
+    assert len(messages) == 4 and "changed" not in json.dumps(attrs)
+
+
+def test_a_frozen_export_thread_does_not_hold_the_call(app):
+    release = threading.Event()
+    started = app(redact=lambda v: release.wait(5) and v)
+    run_chat()
+    threading.Thread(target=zoroval.flush, args=(3,), daemon=True).start()   # wake the export thread now
+    time.sleep(0.05)
+    begin = time.monotonic()
+    for _ in range(20):
+        run_chat()
+    assert time.monotonic() - begin < 1
+    release.set()
+    assert "gen_ai.output.messages" in started.sent()["chat m"]
+
+
+def test_with_another_exporter_content_is_ready_and_clean_when_the_span_ends(app):
+    seen = Seen()
+    app(redact="basic", processors=[seen])
+    run_chat()
+    assert "[EMAIL]" in seen.spans["chat m"]["gen_ai.input.messages"]
+    assert "[EMAIL]" in seen.spans["turn"]["zoroval.output"]
+    assert SECRET not in json.dumps(seen.spans)
+
+
+def test_an_exporter_that_joins_during_a_call_sees_clean_content(app):
+    seen = Seen()
+    started = app(redact="basic")
+    gen = openai_integration._chat_start(CLIENT, chat_kwargs())
+    assert SECRET not in json.dumps(dict(gen.span.attributes))
+    started.provider.add_span_processor(seen)
+    openai_integration._chat_finish(gen, chat_reply())
+    assert "[EMAIL]" in seen.spans["chat m"]["gen_ai.input.messages"]
+    assert SECRET not in json.dumps(seen.spans)
+    assert started.sent()["chat m"]["gen_ai.input.messages"] == seen.spans["chat m"]["gen_ai.input.messages"]
+
+
+def test_attribute_length_limit_of_the_app_is_kept(app):
+    started = app(limits=SpanLimits(max_span_attribute_length=50))
+    run_chat()
+    assert len(started.sent()["chat m"]["gen_ai.input.messages"]) == 50
+
+
+def test_other_tools_spans_are_redacted_on_a_copy(app):
+    started = app(redact="basic")
+    span = started.provider.get_tracer("openinference.instrumentation.x").start_span("theirs")
+    span.set_attribute("input.value", SECRET)
+    span.end()
+    assert started.sent()["theirs"]["input.value"] == "[EMAIL]"
+    assert span.attributes["input.value"] == SECRET
+
+
+def test_a_span_that_cannot_be_cleaned_is_not_sent(app, monkeypatch):
+    started = app(redact="basic")
+    monkeypatch.setattr(_state.get().processor, "_scrub", boom)
+    span = started.provider.get_tracer("openinference.instrumentation.x").start_span("theirs")
+    span.set_attribute("input.value", SECRET)
+    span.end()
+    run_chat()
+    assert set(started.sent()) == {"turn", "chat m"}
+
+
+def test_tool_run_right_after_the_reply_is_linked(app):
+    started = app()
+    with zoroval.turn("turn"):
+        gen = openai_integration._chat_start(CLIENT, chat_kwargs())
+        openai_integration._chat_finish(gen, chat_reply())
+        with zoroval.tool("pay", arguments={"to": SECRET}):
+            pass
+    assert started.sent()["execute_tool pay"]["gen_ai.tool.call.id"] == "c1"
+
+
+def test_redact_function_sees_the_context_variables_of_the_call(app):
+    tenant = contextvars.ContextVar("tenant", default="none")
+    started = app(redact=lambda value: tenant.get())
+    token = tenant.set("acme")
+    with zoroval.turn("turn", input="hi"):
+        pass
+    tenant.reset(token)
+    assert started.sent()["turn"]["zoroval.input"] == '"acme"'
+
+
+def test_a_type_that_cannot_be_copied_is_captured_at_once(app):
+    @dataclasses.dataclass
+    class Order:
+        id: int
+
+    started = app()
+    order = Order(1)
+    with zoroval.turn("turn", input={"order": order}) as turn:
+        order.id = 2
+        turn.set_output("first")
+        turn.set_output(order)     # the last value wins, whichever way each was captured
+        order.id = 3
+    attrs = started.sent()["turn"]
+    assert (attrs["zoroval.input"], attrs["zoroval.output"]) == ('{"order":{"id":1}}', '{"id":2}')
+
+
+def test_snapshot_of_a_pydantic_model():
+    pydantic = pytest.importorskip("pydantic")
+
+    class Part(pydantic.BaseModel):
+        model_config = {"extra": "allow"}
+        text: str
+        tags: list = []
+
+    part = Part(text="a", tags=[1], more={"k": [2]})
+    copy, _ = _deferred.snapshot([part])
+    before = _json.dumps([part])
+    part.text, part.more["k"][0] = "b", 9
+    part.tags.append(2)
+    assert _json.dumps(copy) == before
+
+
+@pytest.mark.parametrize("value", [object(), {1, 2}, iter([1]), {(1, 2): 3}])
+def test_snapshot_refuses_what_it_does_not_know(value):
+    with pytest.raises(_deferred.CannotSnapshot):
+        _deferred.snapshot(value)
+
+
+def test_snapshot_refuses_a_loop():
+    loop = []
+    loop.append(loop)
+    with pytest.raises(_deferred.CannotSnapshot):
+        _deferred.snapshot(loop)
+
+
+def test_queue_limit_counts_content_that_is_still_raw(app):
+    started = app(max_queue_bytes=300_000, max_batch_bytes=10_000_000)
+    before = zoroval.status()["spans_dropped"]
+    for i in range(5):
+        with zoroval.turn(f"turn {i}", input="x" * 100_000):
+            pass
+    assert zoroval.status()["queue_bytes"] <= 300_000
+    assert zoroval.status()["spans_dropped"] - before == 3
+    assert set(started.sent()) == {"turn 3", "turn 4"}

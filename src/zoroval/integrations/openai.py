@@ -12,6 +12,7 @@ import json
 from typing import Any, Optional
 
 from .. import _context, _json
+from .._deferred import breathe
 from .._util import internal_error
 from ._common import (MARK, AsyncStream, Generation, SyncStream, client_host, foreign_wrapper, get, given,
                       hook_raw_response, is_ours, needs_parse_hook, media_part, provider_from_host, safe, strip_inline_media, text_part,
@@ -107,6 +108,7 @@ def _content_parts(content: Any) -> list[dict]:
 def chat_input_messages(messages: Any) -> list[dict]:
     out = []
     for msg in messages or []:
+        breathe()
         role = get(msg, "role")
         if role in ("tool", "function"):
             parts = [{"type": "tool_call_response", "id": get(msg, "tool_call_id"),
@@ -186,10 +188,10 @@ def _chat_start(resource: Any, kwargs: dict) -> Generation:
     gen = Generation(provider=_provider_name(resource), model=get(kwargs, "model"),
                      request_attributes=_request_attributes(resource, kwargs))
     if gen.active:
-        gen.content("gen_ai.input.messages", chat_input_messages(get(kwargs, "messages")))
+        gen.content("gen_ai.input.messages", get(kwargs, "messages") or [], chat_input_messages)
         tools = get(kwargs, "tools")
         if tools:
-            gen.content("gen_ai.tool.definitions", _json.to_plain(list(tools)))
+            gen.content("gen_ai.tool.definitions", list(tools), _json.to_plain)
     return gen
 
 
@@ -363,6 +365,7 @@ def responses_input_messages(value: Any) -> list[dict]:
         return [{"role": "user", "parts": [text_part(value)]}]
     out = []
     for item in value:
+        breathe()
         kind = get(item, "type")
         if kind == "function_call":
             out.append({"role": "assistant", "parts": [{"type": "tool_call", "id": get(item, "call_id"),
@@ -448,10 +451,10 @@ def _responses_start(resource: Any, kwargs: dict) -> Generation:
         instructions = get(kwargs, "instructions")
         if instructions:
             gen.content("gen_ai.system_instructions", [text_part(instructions)])
-        gen.content("gen_ai.input.messages", responses_input_messages(get(kwargs, "input")))
+        gen.content("gen_ai.input.messages", get(kwargs, "input") or [], responses_input_messages)
         tools = get(kwargs, "tools")
         if tools:
-            gen.content("gen_ai.tool.definitions", _json.to_plain(list(tools)))
+            gen.content("gen_ai.tool.definitions", list(tools), _json.to_plain)
     return gen
 
 

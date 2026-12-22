@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Model calls no longer wait for tracing work. Prompts, outputs, tool calls, turn inputs and metadata are copied during the call, then built, redacted and serialized on the export thread. Before the request leaves, the SDK now adds less than 1 ms, also for a 1 MB prompt with redaction on (it was over 100 ms).
+- When another span processor reads the same spans, or the app brings its own TracerProvider, content is still processed during the call, so other exporters get the same redacted spans as before.
+- Redaction of other tools' spans runs on the export thread.
+- A `redact` function now runs on the export thread, with the context variables of the call. Values it keeps in thread-local storage are not visible there.
+- When large prompts arrive faster than they can be redacted, the oldest traces are dropped and counted in `spans_dropped`. Before, the app's calls were slowed instead.
+- `benchmarks/call_overhead.py` measures what the SDK adds to a call.
+
 ## 0.3.2
 
 - Fixed: with OpenTelemetry 1.46 or newer, an app that set its own LoggerProvider after `zoroval.init()` was refused and its log exporters received nothing. They receive log records again, as with older versions.

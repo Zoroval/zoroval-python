@@ -20,12 +20,12 @@ from opentelemetry import trace as otel_trace
 from opentelemetry.trace import SpanKind
 
 from .. import _context, _json, _state
+from .._deferred import NOT_GIVEN_NAMES
 from .._json import apply_redact
 from .._util import internal_error
 from .._version import SCOPE_NAME
 
 MARK = "__zoroval_wrapped__"
-NOT_GIVEN_NAMES = {"NotGiven", "Omit", "_NotGiven", "_Omit"}
 
 
 def given(value: Any) -> bool:
@@ -150,6 +150,22 @@ def wrapped_over(owner: type, method: str, ours: Any) -> bool:
     return current is not None and current is not ours and not is_ours(current)
 
 
+def _tool_calls_field(tool_calls: Any, cfg: Any) -> _json.Captured:
+    redacted = False
+    calls = []
+    for c in tool_calls:
+        call = {"id": c.get("id"), "name": c.get("name")}
+        arguments = c.get("arguments")
+        if arguments is not None:
+            arguments, changed, ok = apply_redact(cfg.redact, arguments)
+            redacted = redacted or changed
+            if ok:
+                call["arguments"] = arguments
+        calls.append(call)
+    text, cut = _json.fit(_json.dumps(calls), cfg.max_content_bytes)
+    return _json.Captured(text, redacted, cut)
+
+
 class Generation:
     """One LLM call as a GenAI semconv CLIENT span."""
 
@@ -201,9 +217,10 @@ class Generation:
                 pass
             self.token = None
 
-    def content(self, key: str, value: Any) -> None:
+    def content(self, key: str, value: Any, build: Optional[Callable[[Any], Any]] = None) -> None:
+        """Record `build(value)`. `value` is what the app passed: it is copied, and built later."""
         if self.span is not None and value is not None:
-            _context.set_content(self.span, key, value)
+            _context.set_content(self.span, key, value, build=build)
 
     def set(self, key: str, value: Any) -> None:
         if self.span is not None and value is not None:
@@ -236,35 +253,18 @@ class Generation:
             if output_messages:
                 _context.set_content(span, "gen_ai.output.messages", output_messages)
             if tool_calls:
-                allowed = _context.content_allowed(span)
-                state = _state.get()
-                redact = state.cfg.redact if state else None
-                redacted = False
-                calls = []
-                for c in tool_calls:
-                    call = {"id": c.get("id"), "name": c.get("name")}
-                    arguments = c.get("arguments")
-                    if allowed and arguments is not None:
-                        arguments, changed, ok = apply_redact(redact, arguments)
-                        redacted = redacted or changed
-                        if ok:
-                            call["arguments"] = arguments
-                    calls.append(call)
-                if redacted:
-                    span.set_attribute(_context.REDACTED, True)
-                limit = state.cfg.max_content_bytes if state else 1 << 20
-                text, cut = _json.fit(_json.dumps(calls), limit)
-                span.set_attribute("zoroval.tool_calls", text)
-                if cut:
-                    _context.add_truncated(span, cut)
+                # Now, not later: the app may run the tool as soon as it has the reply.
                 _context.register_tool_calls(span, tool_calls)
+                if not _context.content_allowed(span):
+                    tool_calls = [{"id": c.get("id"), "name": c.get("name")} for c in tool_calls]
+                _context.set_field(span, "zoroval.tool_calls", tool_calls, _tool_calls_field)
             if error is not None:
                 _context.record_error(span, error)
         except Exception as inner:  # noqa: BLE001
             internal_error("generation.finish", inner)
         finally:
             try:
-                span.end()
+                _context.end_span(span)
             except Exception as inner:  # noqa: BLE001
                 internal_error("generation.end", inner)
 

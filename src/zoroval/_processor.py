@@ -13,6 +13,7 @@ TracerProvider beside any other processors, so the app's own exporters are untou
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import hashlib
 import os
@@ -27,6 +28,7 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
 from . import _context
 from ._config import Config
+from ._deferred import Deferred, breathe, set_pace
 from ._json import apply_redact
 from ._transport import WIRE_MARGIN, Transport, uuid7
 from ._util import COUNTERS, internal_error, log_once
@@ -144,7 +146,20 @@ class _Bounded(OrderedDict):
             self.popitem(last=False)
 
 
-_Item = tuple  # (span, extras, estimated size)
+_Item = tuple  # (span, extras, estimated size, content still to process or None)
+
+
+class _Scrub:
+    """Another tool's span, to go through the redact hook on the export thread."""
+
+    __slots__ = ("_processor", "_context")
+
+    def __init__(self, processor: "ZorovalSpanProcessor") -> None:
+        self._processor = processor
+        self._context = contextvars.copy_context()   # the redact hook may read the call's context variables
+
+    def finish(self, span: ReadableSpan, cfg: Config) -> ReadableSpan:
+        return self._context.run(self._processor._scrub, span)
 
 
 class _Batch:
@@ -178,6 +193,9 @@ class ZorovalSpanProcessor(SpanProcessor):
         self._notes = _Bounded(_MAX_NOTES)          # span id -> conversation id (inherited or explicit)
         self._suppressed = _Bounded(_MAX_NOTES)     # span id -> True (native child of our generation)
         self._generations = _Bounded(_MAX_NOTES)    # our generation span ids
+        # span id -> its content still to process. The span itself holds the only strong reference.
+        self._deferred: "weakref.WeakValueDictionary[int, Deferred]" = weakref.WeakValueDictionary()
+        self.own_provider: Any = None               # the TracerProvider, when Zoroval created it
         self._init_runtime()
         _LIVE.add(self)
 
@@ -186,7 +204,7 @@ class ZorovalSpanProcessor(SpanProcessor):
     def _init_runtime(self) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._queue: Deque[tuple[ReadableSpan, Optional[dict], int]] = deque()
+        self._queue: Deque[_Item] = deque()
         self._retry: Deque[_Batch] = deque()       # batches put back; older than everything in _queue
         self._retry_spans = 0
         self._queue_bytes = 0                       # both deques
@@ -195,6 +213,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         self._enqueued = 0
         self._completed = 0
         self._flush_requested = False
+        self._flush_waiters = 0
         self._stopping = False
         self._stopped = False
         self._hard_deadline = float("inf")
@@ -214,6 +233,41 @@ class ZorovalSpanProcessor(SpanProcessor):
                 return
             self._thread = threading.Thread(target=self._run, name="zoroval-export", daemon=True)
             self._thread.start()
+
+    # ------------------------------------------------------------------ content processed later
+
+    def _only_reader(self) -> bool:
+        """True when no other span processor sees our spans: Zoroval made the provider, and nobody
+        added a processor or an attribute length limit to it. Checked per call: one may join later."""
+        provider = self.own_provider
+        if provider is None or self._stopped:
+            return False
+        try:
+            if provider._span_limits.max_span_attribute_length is not None:
+                return False
+            return all(p is self or (isinstance(p, ZorovalSpanProcessor) and p._stopped)
+                       for p in provider._active_span_processor._span_processors)
+        except AttributeError:   # another OpenTelemetry version: capture at once, as with other exporters
+            return False
+
+    def deferred(self, span: Any) -> Optional[Deferred]:
+        """Where to keep this span's content until the export thread processes it. None: do it now,
+        because another exporter reads the span when it ends and must find its (redacted) content."""
+        if not self._only_reader():
+            return None
+        span_id = span.get_span_context().span_id
+        found = self._deferred.get(span_id)
+        if found is None:
+            found = span._zoroval_deferred = self._deferred[span_id] = Deferred()
+        return found
+
+    def reclaim(self, span: Any) -> list:
+        """At span end: the processed content, if another exporter joined since it was captured."""
+        span_id = span.get_span_context().span_id
+        if span_id not in self._deferred or self._only_reader():
+            return []
+        found = self._deferred.pop(span_id, None)
+        return found.captured(self.cfg) if found is not None else []
 
     # ------------------------------------------------------------------ SpanProcessor hooks
 
@@ -258,6 +312,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         COUNTERS.add("spans_seen")
         span_id = span.context.span_id
         note = self._notes.pop(span_id, None)
+        work: Any = self._deferred.pop(span_id, None)
         if self._suppressed.pop(span_id, None):
             COUNTERS.add("spans_filtered")
             return
@@ -273,8 +328,13 @@ class ZorovalSpanProcessor(SpanProcessor):
         extras = None
         if note and "zoroval.conversation.id" not in attrs and "gen_ai.conversation.id" not in attrs:
             extras = {"gen_ai.conversation.id": note}
-        span = self._scrub(span)
-        self._enqueue(span, extras, estimate_size(span))
+        size = estimate_size(span)
+        if work is not None:
+            size += work.size
+        elif self.cfg.redact is not None and span.instrumentation_scope is not None \
+                and span.instrumentation_scope.name != SCOPE_NAME:
+            work = _Scrub(self)
+        self._enqueue(span, extras, size, work)
 
     def _scrub(self, span: ReadableSpan) -> ReadableSpan:
         """Other tools' spans carry content under their own keys. Run the redact hook on it, on a
@@ -289,6 +349,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         if not hits and len(events) == len(span.events or ()):
             return span
         for key in hits:
+            breathe()
             value, changed, ok = apply_redact(cfg.redact, attrs[key])
             if not ok:
                 del attrs[key]
@@ -301,11 +362,11 @@ class ZorovalSpanProcessor(SpanProcessor):
         clean._events = events  # type: ignore[attr-defined]
         return clean
 
-    def _enqueue(self, span: ReadableSpan, extras: Optional[dict], size: int) -> None:
+    def _enqueue(self, span: ReadableSpan, extras: Optional[dict], size: int, work: Any = None) -> None:
         if self._pid != os.getpid():
             self._after_fork_in_child()
         with self._cond:
-            self._queue.append((span, extras, size))
+            self._queue.append((span, extras, size, work))
             self._queue_bytes += size
             self._enqueued += 1
             dropped = self._drop_oldest_locked()
@@ -408,7 +469,38 @@ class ZorovalSpanProcessor(SpanProcessor):
                     return batch
                 waited = False
 
+    def _in_a_hurry(self) -> bool:
+        """Someone waits for the queue, or it is filling up: take only the shortest breaks."""
+        return self._flush_waiters > 0 or self._stopping or self._queue_bytes > self.cfg.max_queue_bytes // 4
+
+    def _finish_content(self, batch: _Batch) -> bool:
+        """Build, redact and serialize the content of a batch, once per span. False: out of time."""
+        done: Deque[_Item] = deque()
+        complete = True
+        while batch.items:
+            item = batch.items[0]
+            work = item[3] if len(item) > 3 else None
+            if work is not None:
+                if time.monotonic() >= self._hard_deadline - 0.05:
+                    complete = False
+                    break
+                try:
+                    span = work.finish(item[0], self.cfg)
+                except Exception as error:  # noqa: BLE001  (never send a span that was not processed)
+                    internal_error("finish_content", error)
+                    COUNTERS.add("spans_failed")
+                    batch.items.popleft()
+                    continue
+                item = (span, item[1], estimate_size(span), None)
+            batch.items.popleft()
+            done.append(item)
+        done.extend(batch.items)
+        batch.items = done
+        batch.size = sum(item[2] for item in done)
+        return complete
+
     def _run(self) -> None:
+        set_pace(self._in_a_hurry)
         while True:
             batch = self._next_batch()
             if batch is None:
@@ -439,6 +531,11 @@ class ZorovalSpanProcessor(SpanProcessor):
         count = len(batch.items)
         if not self.cfg.api_key or self.transport.fatal_reason:
             COUNTERS.add("spans_failed", count)
+            return 0
+        if not self._finish_content(batch):
+            return self._put_back(batch)
+        count = len(batch.items)
+        if not count:
             return 0
         spans = [item[0] for item in batch.items]
         extras = {item[0].context.span_id: item[1] for item in batch.items if item[1]}
@@ -522,11 +619,15 @@ class ZorovalSpanProcessor(SpanProcessor):
                 self._cond.notify_all()
             self._ensure_worker()
             with self._cond:
-                while self._completed < target:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return False
-                    self._cond.wait(min(remaining, 0.25))
+                self._flush_waiters += 1
+                try:
+                    while self._completed < target:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        self._cond.wait(min(remaining, 0.25))
+                finally:
+                    self._flush_waiters -= 1
             return True
         except Exception as error:  # noqa: BLE001
             internal_error("flush", error)

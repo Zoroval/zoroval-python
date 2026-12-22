@@ -12,6 +12,7 @@ import json
 from typing import Any, Optional
 
 from .. import _json
+from .._deferred import breathe
 from .._util import internal_error
 from ._common import (MARK, AsyncStream, Generation, SyncStream, client_host, foreign_wrapper, get, given,
                       hook_raw_response, is_ours, media_part, needs_parse_hook, provider_from_host, safe,
@@ -58,6 +59,7 @@ def _server_result(block: Any) -> dict:
 
 
 def _blocks(content: Any) -> list[dict]:
+    breathe()
     if content is None or not given(content):
         return []
     if isinstance(content, str):
@@ -69,7 +71,7 @@ def _blocks(content: Any) -> list[dict]:
             parts.append(text_part(get(block, "text"), "citations", get(block, "citations")))
         elif _is_call_block(kind):
             parts.append({"type": "tool_call", "id": get(block, "id"), "name": get(block, "name"),
-                          "arguments": _json.dumps(_json.to_plain(get(block, "input")))})
+                          "arguments": _json.dumps(get(block, "input"))})
         elif kind == "tool_result":
             part = {"type": "tool_call_response", "id": get(block, "tool_use_id"),
                     "response": _tool_result_text(get(block, "content"))}
@@ -99,7 +101,7 @@ def _tool_calls(content: Any) -> list[dict]:
     for block in content or []:
         if get(block, "type") == "tool_use":  # server and MCP tools run outside the app: no tool span to link
             calls.append({"id": get(block, "id"), "name": get(block, "name"),
-                          "arguments": _json.dumps(_json.to_plain(get(block, "input")))})
+                          "arguments": _json.dumps(get(block, "input"))})
     return calls
 
 
@@ -147,11 +149,11 @@ def _start(resource: Any, kwargs: dict, stream: Optional[bool] = None) -> Genera
     if gen.active:
         system = get(kwargs, "system")
         if system:
-            gen.content("gen_ai.system_instructions", _blocks(system))
-        gen.content("gen_ai.input.messages", input_messages(get(kwargs, "messages")))
+            gen.content("gen_ai.system_instructions", system, _blocks)
+        gen.content("gen_ai.input.messages", get(kwargs, "messages") or [], input_messages)
         tools = get(kwargs, "tools")
         if tools:
-            gen.content("gen_ai.tool.definitions", _json.to_plain(list(tools)))
+            gen.content("gen_ai.tool.definitions", list(tools), _json.to_plain)
     return gen
 
 

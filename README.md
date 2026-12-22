@@ -4,7 +4,7 @@ The Zoroval Python SDK. It sends your LLM app's traces to Zoroval as whole conve
 
 - One line to start. OpenAI and Anthropic calls are traced automatically.
 - One trace per conversation.
-- Safe for production: it never raises into your code and never slows a request.
+- Safe for production: it never raises into your code, and it processes and sends traces in the background. See [Speed](#speed).
 - Keeps your current tracing. No rip and replace.
 
 ## Install and set up
@@ -78,6 +78,26 @@ with zoroval.trace("nightly-report"):
 
 Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`.
 
+## Speed
+
+Zoroval adds less than 1 ms to a typical model call, with redaction on or off. During the call it only keeps a copy of your message list. Building the trace, redaction and sending happen on a background thread, after the call.
+
+Median time added before the request leaves, on a laptop:
+
+| Prompt | Redaction off | `redact="basic"` |
+|---|---|---|
+| 10 KB | under 1 ms | under 1 ms |
+| 100 KB | under 1 ms | under 1 ms |
+| 1 MB | under 1 ms | under 1 ms |
+
+Three cases differ:
+
+- **Another exporter reads the same spans.** When your app has its own OpenTelemetry provider, or adds a span processor to ours, prompts are processed during the call, so that your exporter gets complete, redacted spans. That adds 1 to 2 ms for 100 KB and about 4 ms for 1 MB, or 10 to 15 ms per 100 KB with `redact="basic"`.
+- **Many large prompts at once.** Python threads share one interpreter, so background work can delay other threads for a few milliseconds at a time. If prompts arrive faster than they can be processed, the oldest traces are dropped and counted in `zoroval.status()`. Your calls do not wait.
+- **`zoroval.flush()`** waits for the background work, up to its timeout.
+
+Measure it on your machine with [benchmarks/call_overhead.py](https://github.com/Zoroval/zoroval-python/blob/main/benchmarks/call_overhead.py).
+
 ## Privacy
 
 Prompts, outputs and tool calls are sent as they are unless you turn on redaction.
@@ -107,7 +127,8 @@ It does not find names, addresses, health details, bank account or UPI IDs, land
 
 - Redaction also covers the standard prompt and output fields of other tools' spans. The built-in also cleans metadata and error messages. User ids, conversation ids, tags and span names are sent as you set them.
 - While redaction is on, GenAI log events are not sent.
-- Redaction runs in your process. The built-in adds about 15 ms per 100 KB of text on a laptop, and nothing when it is off.
+- Redaction runs in your process, normally on a background thread. The built-in needs 10 to 15 ms of processor time per 100 KB of text on a laptop, and none when it is off. See [Speed](#speed).
+- Your own function also runs on that thread. It sees the context variables of the call, but not its thread-local values.
 - Only LLM spans are sent. Your app's HTTP, database and other spans stay with you.
 
 ## License

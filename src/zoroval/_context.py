@@ -106,14 +106,6 @@ def tracer() -> Any:
     return state.tracer
 
 
-def capture(value: Any, *, limit: Optional[int] = None) -> _json.Captured:
-    state = _state.get()
-    if state is None:
-        return _json.Captured(None, False, 0)
-    cfg = state.cfg
-    return _json.capture(value, redact=cfg.redact, limit=limit or cfg.max_content_bytes)
-
-
 def content_allowed(span: Any) -> bool:
     """False when content must not be serialized for this span (tracing off, or sampled out
     while Zoroval owns the provider so no other exporter needs the content)."""
@@ -129,40 +121,74 @@ def content_allowed(span: Any) -> bool:
     return True
 
 
-def set_content(span: Any, key: str, value: Any, *, limit: Optional[int] = None) -> None:
-    """Capture `value` into span attribute `key`, with redact and size cap flags."""
+def set_content(span: Any, key: str, value: Any, *, limit: Optional[int] = None,
+                build: Optional[Callable[[Any], Any]] = None) -> None:
+    """Capture `value` (or `build(value)`) into span attribute `key`, with redact and size cap flags."""
     if value is None or not content_allowed(span):
         return
-    captured = capture(value, limit=limit)
+
+    def content(raw: Any, cfg: Any) -> _json.Captured:
+        return _json.capture(build(raw) if build else raw, redact=cfg.redact, limit=limit or cfg.max_content_bytes)
+
+    set_field(span, key, value, content)
+
+
+def set_field(span: Any, key: str, value: Any, capture: Callable[[Any, Any], _json.Captured]) -> None:
+    """Put `capture(value, cfg)` on the span: on the export thread when only Zoroval reads the span,
+    at once when the app's own exporters read it too (see ZorovalSpanProcessor.deferred)."""
+    state = _state.get()
+    if state is None:
+        return
+    deferred = state.processor.deferred(span)
+    if deferred is not None and deferred.add(key, value, capture, state.cfg):
+        return
+    _write(span, key, capture(value, state.cfg))
+
+
+def _write(span: Any, key: str, captured: _json.Captured) -> None:
+    attrs: dict[str, Any] = {TRUNCATED: (getattr(span, "attributes", None) or {}).get(TRUNCATED, 0)}
+    merge_captured(attrs, key, captured)
+    for name, value in attrs.items():
+        if name != TRUNCATED or value:
+            span.set_attribute(name, value)
+
+
+def merge_captured(attrs: dict[str, Any], key: str, captured: _json.Captured) -> None:
     if captured.text is not None:
-        span.set_attribute(key, captured.text)
+        attrs[key] = captured.text
     if captured.redacted:
-        span.set_attribute(REDACTED, True)
+        attrs[REDACTED] = True
     if captured.truncated_bytes:
-        add_truncated(span, captured.truncated_bytes)
+        attrs[TRUNCATED] = int(attrs.get(TRUNCATED) or 0) + captured.truncated_bytes
 
 
-def add_truncated(span: Any, count: int) -> None:
-    attrs = getattr(span, "attributes", None) or {}
-    previous = attrs.get(TRUNCATED, 0) if hasattr(attrs, "get") else 0
-    span.set_attribute(TRUNCATED, int(previous or 0) + int(count))
+def end_span(span: Any) -> None:
+    """End one of our spans. If another exporter joined the provider while it was open, its content
+    goes on the span first, so that exporter sees what it would have seen."""
+    try:
+        state = _state.get()
+        if state is not None:
+            for key, captured in state.processor.reclaim(span):
+                _write(span, key, captured)
+    except Exception as error:  # noqa: BLE001
+        internal_error("end_span", error)
+    span.end()
 
 
 def set_metadata_attr(span: Any, metadata: Optional[dict]) -> None:
-    if not metadata:
-        return
-    state = _state.get()
-    limit = state.cfg.max_metadata_bytes if state else 16 * 1024
-    if builtin_on():
+    if metadata:
+        set_field(span, METADATA, metadata, _metadata_field)
+
+
+def _metadata_field(metadata: Any, cfg: Any) -> _json.Captured:
+    if (cfg.redact_mode or "").startswith("basic"):
         try:
             metadata = _redact.redact_value(metadata)
         except Exception:  # noqa: BLE001  (cannot scan: send nothing rather than raw values)
             COUNTERS.add("redact_errors")
-            return
-    text, cut = _json.fit(_json.dumps(metadata), limit)
-    span.set_attribute(METADATA, text)
-    if cut:
-        add_truncated(span, cut)
+            return _json.Captured(None, False, 0)
+    text, cut = _json.fit(_json.dumps(metadata), cfg.max_metadata_bytes)
+    return _json.Captured(text, False, cut)
 
 
 def conversation_attributes() -> dict[str, Any]:
@@ -482,7 +508,7 @@ class _SpanScope:
                 record_error(span, error)
             if obs.is_root:
                 span.set_attribute(GROUPING, self._grouping(obs))
-            span.end()
+            end_span(span)
         except Exception as inner:  # noqa: BLE001
             internal_error(f"{self.kind}.end", inner)
         finally:
