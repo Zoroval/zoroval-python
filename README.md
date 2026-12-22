@@ -74,7 +74,7 @@ with zoroval.trace("nightly-report"):
 | `zoroval.turn(input=None)` | One user turn. |
 | `zoroval.trace(name=None)` | One run of an agent or job. |
 | `@zoroval.step`, `@zoroval.tool` | A custom step or tool run. |
-| `zoroval.flush()` | Sends what is queued. Call it at the end of serverless handlers. |
+| `zoroval.flush()` | Sends what is queued. Call it at the end of serverless handlers, and `zoroval.flush(60)` at the end of batch jobs. |
 
 Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`.
 
@@ -87,7 +87,7 @@ Four cases differ:
 - **Another exporter reads the same spans.** When your app has its own OpenTelemetry provider, or adds a span processor to ours, prompts are processed during the call, so that your exporter gets complete, redacted spans. That adds 1 to 2 ms for 100 KB and about 4 ms for 1 MB, or 10 to 15 ms per 100 KB with `redact="basic"`.
 - **Your own `redact` function.** Prompts are then processed during the call, and the function's own time is added.
 - **Many large prompts at once.** Python threads share one interpreter, so background work can briefly delay other threads: usually a few milliseconds, and up to about 20 ms when `redact="basic"` reads a single 1 MB message. If prompts arrive faster than they can be processed, the oldest traces are dropped and counted in `zoroval.status()`. Your calls do not wait.
-- **`zoroval.flush()` and process exit** wait for the background work, up to their timeout.
+- **`zoroval.flush()` and process exit** wait for the background work, up to their timeout: 5 seconds unless you set another. A batch job that sends many large prompts should call `zoroval.flush(60)` before it ends, or the traces still waiting are lost. The SDK then logs how many, and counts them in `zoroval.status()`.
 
 Each model call's span carries `zoroval.sdk.overhead_us`, the time the SDK took inside that call. Measure it on your machine with [benchmarks/call_overhead.py](https://github.com/Zoroval/zoroval-python/blob/main/benchmarks/call_overhead.py).
 

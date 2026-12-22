@@ -212,11 +212,17 @@ class Deferred:
 SLICE_S = 0.0005
 MAX_PAUSE_S = 0.01     # never longer: a flush or the process exit may be waiting
 HANDOVER_S = 0.00005   # in a hurry: just long enough for a waiting thread to take over
+# Some systems turn that into milliseconds (coarse timers, a throttled process). In a hurry the next slice
+# is then longer, so that most of the time is still spent working. Python makes a busy thread give way
+# after 5 ms anyway.
+WORK_PER_PAUSE = 4
+MAX_SLICE_S = 0.05
 
 
 class _Pace(threading.local):
     hurry: Optional[Callable[[], bool]] = None    # None: not the export thread
     since = 0.0
+    pause = 0.0                                   # how long the last short break really took
 
 
 _pace = _Pace()
@@ -245,5 +251,12 @@ def breathe() -> None:
     spent = time.perf_counter() - _pace.since
     if spent < SLICE_S:
         return
-    time.sleep(HANDOVER_S if hurry() else min(spent, MAX_PAUSE_S))
-    _pace.since = time.perf_counter()
+    if not hurry():
+        time.sleep(min(spent, MAX_PAUSE_S))
+        _pace.pause = 0.0
+        _pace.since = time.perf_counter()
+    elif spent >= min(_pace.pause * WORK_PER_PAUSE, MAX_SLICE_S):
+        begun = time.perf_counter()
+        time.sleep(HANDOVER_S)
+        _pace.since = time.perf_counter()
+        _pace.pause = _pace.since - begun

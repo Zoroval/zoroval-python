@@ -631,3 +631,20 @@ def test_flush_before_exit_sends_a_batch_jobs_large_prompts(app, monkeypatch):
     assert after["spans_exported"] - before["spans_exported"] == 40
     assert after["spans_dropped"] == before["spans_dropped"] and after["spans_failed"] == before["spans_failed"]
     assert started.bodies
+
+
+def test_a_flush_spends_its_time_working_where_short_breaks_take_long(monkeypatch):
+    clock = [100.0]
+    slept = []
+
+    def sleep(seconds):
+        slept.append(0.004)
+        clock[0] += 0.004
+
+    monkeypatch.setattr(_deferred, "time", SimpleNamespace(perf_counter=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(_deferred, "_pace", _deferred._Pace())
+    _deferred.set_pace(lambda: True)
+    for _ in range(10_000):
+        clock[0] += 0.0001   # one second of work
+        _deferred.breathe()
+    assert 0.1 < sum(slept) < 0.3
