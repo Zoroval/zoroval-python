@@ -30,7 +30,7 @@ from ._config import Config
 from ._deferred import Deferred, breathe, set_pace, start_slice
 from ._json import apply_redact
 from ._transport import WIRE_MARGIN, Transport, uuid7
-from ._util import COUNTERS, internal_error, log_once
+from ._util import COUNTERS, internal_error, log_once, logger
 from ._version import SCOPE_NAME
 
 GENAI_SCOPE_PREFIXES = (
@@ -212,6 +212,8 @@ class ZorovalSpanProcessor(SpanProcessor):
         self._ok_streak = 0
         self._enqueued = 0
         self._completed = 0
+        self._in_flight = 0                         # taken by the export thread, in no counter yet
+        self._given_up = False                      # shutdown ran out of time and counted what was left
         self._flush_requested = False
         self._flush_waiters = 0
         self._stopping = False
@@ -387,6 +389,13 @@ class ZorovalSpanProcessor(SpanProcessor):
         self._report_dropped(dropped)
         self._ensure_worker()
 
+    def _settle(self, counter: str, count: int = 1) -> None:
+        """Count spans the export thread is done with. Once shutdown gave up, it has counted them."""
+        with self._cond:
+            if not self._given_up:
+                self._in_flight -= count
+                COUNTERS.add(counter, count)
+
     def _pending_spans(self) -> int:
         return len(self._queue) + self._retry_spans
 
@@ -420,12 +429,15 @@ class ZorovalSpanProcessor(SpanProcessor):
         """Put batches back at the front of the queue, under the caps. Returns the spans put back."""
         count = 0
         with self._cond:
+            if self._given_up:
+                return 0
             for batch in reversed(batches):
                 if batch.items:
                     self._retry.appendleft(batch)
                     self._retry_spans += len(batch.items)
                     self._queue_bytes += batch.size
                     count += len(batch.items)
+            self._in_flight -= count
             dropped = self._drop_oldest_locked()
         self._report_dropped(dropped)
         return count
@@ -477,6 +489,7 @@ class ZorovalSpanProcessor(SpanProcessor):
                 if not self._queue and not self._retry:
                     self._flush_requested = False
                 if batch is not None:
+                    self._in_flight = len(batch.items)
                     return batch
                 waited = False
 
@@ -500,7 +513,7 @@ class ZorovalSpanProcessor(SpanProcessor):
                     span = work.finish(item[0], self.cfg)
                 except Exception as error:  # noqa: BLE001  (never send a span that was not processed)
                     internal_error("finish_content", error)
-                    COUNTERS.add("spans_failed")
+                    self._settle("spans_failed")
                     batch.items.popleft()
                     continue
                 item = (span, item[1], estimate_size(span), None)
@@ -523,7 +536,7 @@ class ZorovalSpanProcessor(SpanProcessor):
                 put_back = self._export(batch)
             except Exception as error:  # noqa: BLE001
                 internal_error("export", error)
-                COUNTERS.add("spans_failed", size)
+                self._settle("spans_failed", self._in_flight)
             with self._cond:
                 self._completed += size - put_back
                 self._cond.notify_all()
@@ -542,7 +555,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         """Send one batch. Returns how many of its spans went back to the queue."""
         count = len(batch.items)
         if not self.cfg.api_key or self.transport.fatal_reason:
-            COUNTERS.add("spans_failed", count)
+            self._settle("spans_failed", count)
             return 0
         if not self._finish_content(batch):
             return self._put_back(batch)
@@ -555,7 +568,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         body = self.transport.compress(raw)
         if len(body) > self.cfg.max_request_bytes - WIRE_MARGIN:
             if count == 1:
-                COUNTERS.add("spans_failed")
+                self._settle("spans_failed")
                 self.transport.report_dropped(1)
                 log_once("span-too-large", "zoroval: one span was larger than the gateway limit after "
                          "compression and was dropped. Lower max_content_bytes.")
@@ -570,9 +583,9 @@ class ZorovalSpanProcessor(SpanProcessor):
         if result.ok:
             self._sent_ok()
             COUNTERS.add("batches_sent")
-            COUNTERS.add("spans_exported", count - result.rejected)
+            self._settle("spans_exported", count - result.rejected)
             if result.rejected:
-                COUNTERS.add("spans_rejected", result.rejected)
+                self._settle("spans_rejected", result.rejected)
             return 0
         if (result.status == 413 or result.timeout) and count > 1:
             if result.timeout:
@@ -582,7 +595,7 @@ class ZorovalSpanProcessor(SpanProcessor):
             return self._put_back(*batch.halves())
         if result.fatal:
             COUNTERS.add("batches_failed")
-            COUNTERS.add("spans_failed", count)
+            self._settle("spans_failed", count)
             self.transport.report_dropped(count)
             with self._cond:
                 lost = self._pending_spans()
@@ -610,7 +623,7 @@ class ZorovalSpanProcessor(SpanProcessor):
                      "retried in %.1fs, then with growing waits.", result.reason, delay)
             return self._put_back(batch)
         COUNTERS.add("batches_failed")
-        COUNTERS.add("spans_failed", count)
+        self._settle("spans_failed", count)
         self.transport.report_dropped(count)
         return 0
 
@@ -663,13 +676,18 @@ class ZorovalSpanProcessor(SpanProcessor):
                     self.transport.abort.set()
                     thread.join(0.1)
             with self._cond:
-                left = self._pending_spans()
+                left = self._pending_spans() + self._in_flight
+                self._given_up = True
                 self._queue.clear()
                 self._retry.clear()
                 self._retry_spans = 0
                 self._queue_bytes = 0
+                if left:
+                    COUNTERS.add("spans_failed", left)
             if left:
-                COUNTERS.add("spans_failed", left)
+                logger.warning("zoroval: %d span(s) were not sent within the %g s that shutdown waits, and are lost. "
+                               "Call zoroval.flush() before exit with enough time, for example zoroval.flush(60).",
+                               left, timeout)
             if thread is None or not thread.is_alive():
                 self.transport.close()
         except Exception as error:  # noqa: BLE001

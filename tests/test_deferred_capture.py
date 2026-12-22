@@ -399,6 +399,41 @@ def test_inline_media_is_not_kept_and_is_recorded_as_before(app):
     assert [p["content"] for p in parts[1:]] == ["[image omitted]", "[audio omitted]", "[file omitted]"]
 
 
+ROWS = "name,total\n" + "ana,12\n" * 60
+B64 = "QUJD" * 200
+TOOL_INPUTS = [{"format": "csv", "data": ROWS}, {"file_data": ROWS}, {"type": "base64", "data": B64},
+               {"input_audio": {"data": B64, "format": "wav"}}, {"file": {"file_data": B64}},
+               {"url": "data:text/csv;base64," + B64}]
+
+
+def test_tool_input_and_tool_results_are_not_taken_for_media(app):
+    blocks = [{"type": "tool_use", "id": f"t{i}", "name": "save", "input": value} for i, value in enumerate(TOOL_INPUTS)]
+    claude = {"model": "claude", "messages": [
+        {"role": "assistant", "content": blocks},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t0", "content": ROWS},
+                                     {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": ROWS}]}]}]}
+    chat = {"model": "chat", "messages": [
+        {"role": "assistant", "tool_calls": [
+            {"id": f"c{i}", "type": "function", "function": {"name": "save", "arguments": arguments}}
+            for i, value in enumerate(TOOL_INPUTS) for arguments in (json.dumps(value), value)]},
+        {"role": "tool", "tool_call_id": "c0", "content": json.dumps({"format": "csv", "data": ROWS})}]}
+    responses = {"model": "responses", "input": [
+        {"type": "function_call", "call_id": "f", "name": "save", "arguments": json.dumps(TOOL_INPUTS[0])},
+        {"type": "function_call_output", "call_id": "f", "output": json.dumps({"format": "csv", "data": ROWS})}]}
+    results = []
+    for own in (True, False):
+        started = app(own=own)
+        anthropic_integration._start(CLIENT, claude).finish()
+        openai_integration._chat_start(CLIENT, chat).finish()
+        openai_integration._responses_start(CLIENT, responses).finish()
+        results.append({name: attrs["gen_ai.input.messages"] for name, attrs in started.sent().items()})
+        zoroval.shutdown(0.5)
+    assert results[0] == results[1]
+    assert "omitted" not in str(results[0])
+    counts = {name: (text.count("ana,12"), text.count(B64)) for name, text in results[0].items()}
+    assert counts == {"chat claude": (240, 4), "chat chat": (300, 8), "chat responses": (120, 0)}
+
+
 @pytest.mark.parametrize("own", [True, False], ids=["deferred", "inline"])
 @pytest.mark.parametrize("redact", ["basic", lambda v: json.loads(json.dumps(v).replace(SECRET, "[EMAIL]"))],
                          ids=["basic", "function"])
@@ -555,3 +590,44 @@ def test_openai_client_with_plain_init():
         assert [[a[k] for k in keys] for a in theirs.seen] == [[a[k] for k in keys] for _, a in deferred]
         assert zoroval.status()["internal_errors"] == 0
     """)
+
+
+def test_every_span_lost_at_shutdown_is_counted_and_logged_once(app, monkeypatch, caplog):
+    app()
+    finish = _deferred.Deferred.finish
+    busy = threading.Event()
+
+    def slow(self, span, cfg):
+        busy.set()
+        time.sleep(0.4)
+        return finish(self, span, cfg)
+
+    monkeypatch.setattr(_deferred.Deferred, "finish", slow)
+    before = zoroval.status()
+    for _ in range(3):
+        with zoroval.turn("t", input="x"):
+            pass
+    threading.Thread(target=zoroval.flush, args=(0.1,), daemon=True).start()
+    assert busy.wait(5)     # one span is being processed, in no queue
+    worker = _state.get().processor._thread
+    zoroval.shutdown(0.1)
+    worker.join(5)          # it ends after shutdown gave up, and must not be counted again
+    after = zoroval.status()
+    assert {k: after[k] - before[k] for k in ("spans_queued", "spans_exported", "spans_failed", "spans_dropped")} == {
+        "spans_queued": 3, "spans_exported": 0, "spans_failed": 3, "spans_dropped": 0}
+    lines = [record.getMessage() for record in caplog.records if "not sent" in record.getMessage()]
+    assert len(lines) == 1 and "3 span(s)" in lines[0] and "zoroval.flush(60)" in lines[0]
+
+
+def test_flush_before_exit_sends_a_batch_jobs_large_prompts(app, monkeypatch):
+    monkeypatch.setattr(_deferred, "HANDOVER_S", _deferred.SLICE_S)   # a slow machine: idle at least half the time
+    started = app(redact="basic")
+    before = zoroval.status()
+    text = "the order of priya@example.com is 4521, sent on 12 May; " * 18_000
+    for i in range(40):
+        openai_integration._chat_start(CLIENT, {"model": "m", "messages": [{"role": "user", "content": f"{i} {text}"}]}).finish()
+    assert zoroval.flush(60)
+    after = zoroval.shutdown()
+    assert after["spans_exported"] - before["spans_exported"] == 40
+    assert after["spans_dropped"] == before["spans_dropped"] and after["spans_failed"] == before["spans_failed"]
+    assert started.bodies

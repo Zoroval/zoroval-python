@@ -14,6 +14,7 @@ import copy
 import datetime
 import decimal
 import enum
+import re
 import threading
 import time
 import uuid
@@ -38,13 +39,26 @@ _MEDIA = "data:[omitted]"
 _MIN_MEDIA = 256
 
 
-def _is_media(key: Any, value: str, holder: dict) -> bool:
-    """Fields of a provider request that hold inline media: data URLs, and base64 beside a type or a format."""
+_BASE64 = re.compile(r"(?:data:[^,]{0,200};base64,)?[A-Za-z0-9+/=_\-\r\n]{128}")
+
+
+def _is_media(key: Any, value: str, holder: dict, parent: Any) -> bool:
+    """Is this inline media, in one of the places where a provider request holds it? `holder` is the dict
+    with `key`, and `parent` the key that dict sits under."""
     if key == "data":
-        return holder.get("type") == "base64" or isinstance(holder.get("format"), str)
-    if key == "result":
-        return holder.get("type") == "image_generation_call"
-    return key == "file_data" or (key in ("url", "image_url") and value.startswith("data:"))
+        place = holder.get("type") == "base64" or parent == "input_audio"
+    elif key == "file_data":
+        place = parent == "file" or holder.get("type") == "input_file"
+    elif key == "result":
+        place = holder.get("type") == "image_generation_call"
+    else:
+        place = key in ("url", "image_url") and value.startswith("data:")
+    return place and _BASE64.match(value) is not None
+
+
+def _is_tool_input(key: Any, holder: dict) -> bool:
+    """What the model gave a tool is the app's data, whatever its fields are called."""
+    return key == "arguments" or (key == "input" and str(holder.get("type")).endswith("tool_use"))
 
 
 def snapshot(value: Any, *, request: bool = False) -> tuple[Any, int]:
@@ -69,7 +83,7 @@ class _Walk:
             self.size += len(value)
             return value
         if kind is dict:
-            return self._dict(value)
+            return self._dict(value, None)
         if kind is bytes:
             # Never sent: only the length is (see _json). A model may write its own bytes out as text.
             if not self._models:
@@ -103,14 +117,14 @@ class _Walk:
             raise CannotSnapshot("holds itself, or is nested too deep")
         path.add(id(holder))
 
-    def _dict(self, value: dict) -> dict:
+    def _dict(self, value: dict, parent: Any) -> dict:
         out = {}
         size, entered = 0, False
         for key, item in value.items():
             if type(key) is not str and type(key) not in _FIXED:
                 raise CannotSnapshot(type(key).__name__)
             if type(item) is str:
-                if self.request and len(item) >= _MIN_MEDIA and _is_media(key, item, value):
+                if self.request and len(item) >= _MIN_MEDIA and _is_media(key, item, value, parent):
                     item = _MEDIA
                 size += len(item) + 8
                 out[key] = item
@@ -118,7 +132,14 @@ class _Walk:
                 if not entered:   # most dicts hold only text: those need no loop check
                     self._enter(value)
                     entered = True
-                out[key] = self.copy(item)
+                if self.request and _is_tool_input(key, value):
+                    self.request = False
+                    try:
+                        out[key] = self.copy(item)
+                    finally:
+                        self.request = True
+                else:
+                    out[key] = self._dict(item, key) if type(item) is dict else self.copy(item)
         if entered:
             self._path.discard(id(value))
         self.size += size
