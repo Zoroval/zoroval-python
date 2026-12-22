@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import functools
 import json
+import time
 from typing import Any, Optional
 
-from .. import _json
+from .. import _context, _json
+from .._deferred import breathe
 from .._util import internal_error
 from ._common import (MARK, AsyncStream, Generation, SyncStream, client_host, foreign_wrapper, get, given,
                       hook_raw_response, is_ours, media_part, needs_parse_hook, provider_from_host, safe,
@@ -58,6 +60,7 @@ def _server_result(block: Any) -> dict:
 
 
 def _blocks(content: Any) -> list[dict]:
+    breathe()
     if content is None or not given(content):
         return []
     if isinstance(content, str):
@@ -69,7 +72,7 @@ def _blocks(content: Any) -> list[dict]:
             parts.append(text_part(get(block, "text"), "citations", get(block, "citations")))
         elif _is_call_block(kind):
             parts.append({"type": "tool_call", "id": get(block, "id"), "name": get(block, "name"),
-                          "arguments": _json.dumps(_json.to_plain(get(block, "input")))})
+                          "arguments": _json.dumps(get(block, "input"))})
         elif kind == "tool_result":
             part = {"type": "tool_call_response", "id": get(block, "tool_use_id"),
                     "response": _tool_result_text(get(block, "content"))}
@@ -99,7 +102,7 @@ def _tool_calls(content: Any) -> list[dict]:
     for block in content or []:
         if get(block, "type") == "tool_use":  # server and MCP tools run outside the app: no tool span to link
             calls.append({"id": get(block, "id"), "name": get(block, "name"),
-                          "arguments": _json.dumps(_json.to_plain(get(block, "input")))})
+                          "arguments": _json.dumps(get(block, "input"))})
     return calls
 
 
@@ -142,16 +145,17 @@ def _start(resource: Any, kwargs: dict, stream: Optional[bool] = None) -> Genera
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             attrs[name] = value
     if get(kwargs, "stop_sequences"):
-        attrs["gen_ai.request.stop_sequences"] = [str(s) for s in get(kwargs, "stop_sequences")]
+        attrs["gen_ai.request.stop_sequences"] = [
+            _context.scrub_text(str(s)) for s in get(kwargs, "stop_sequences")]
     gen = Generation(provider=_provider_name(resource), model=get(kwargs, "model"), request_attributes=attrs)
     if gen.active:
         system = get(kwargs, "system")
         if system:
-            gen.content("gen_ai.system_instructions", _blocks(system))
-        gen.content("gen_ai.input.messages", input_messages(get(kwargs, "messages")))
+            gen.content("gen_ai.system_instructions", system, _blocks)
+        gen.content("gen_ai.input.messages", get(kwargs, "messages") or [], input_messages)
         tools = get(kwargs, "tools")
         if tools:
-            gen.content("gen_ai.tool.definitions", _json.to_plain(list(tools)))
+            gen.content("gen_ai.tool.definitions", list(tools), _json.to_plain)
     return gen
 
 
@@ -247,9 +251,11 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
             if wrapped_over(owner, method, async_wrapper):
                 return await original(self, *args, **kwargs)
+            begun = time.perf_counter_ns()
             gen = safe("anthropic.start", _start, self, kwargs)
             if gen is None or not gen.active:
                 return await original(self, *args, **kwargs)
+            gen.working(begun)
             gen.attach()
             try:
                 result = await original(self, *args, **kwargs)
@@ -271,6 +277,8 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
             except Exception as error:  # noqa: BLE001
                 internal_error("anthropic.finish", error)
                 safe("anthropic.end", gen.finish)
+            finally:
+                gen.idle()
             return result
         setattr(async_wrapper, MARK, True)
         return async_wrapper
@@ -279,9 +287,11 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         if wrapped_over(owner, method, wrapper):
             return original(self, *args, **kwargs)
+        begun = time.perf_counter_ns()
         gen = safe("anthropic.start", _start, self, kwargs)
         if gen is None or not gen.active:
             return original(self, *args, **kwargs)
+        gen.working(begun)
         gen.attach()
         try:
             result = original(self, *args, **kwargs)
@@ -303,6 +313,8 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
         except Exception as error:  # noqa: BLE001
             internal_error("anthropic.finish", error)
             safe("anthropic.end", gen.finish)
+        finally:
+            gen.idle()
         return result
     setattr(wrapper, MARK, True)
     return wrapper
@@ -328,9 +340,11 @@ class _StreamManager:
         self._proxy = proxy
 
     def __enter__(self) -> Any:
+        begun = time.perf_counter_ns()
         gen = safe("anthropic.start", _start, self._resource, self._kwargs, True)
         if gen is None or not gen.active:
             return self._manager.__enter__()
+        gen.working(begun)
         gen.attach()
         try:
             stream = self._manager.__enter__()
@@ -340,6 +354,7 @@ class _StreamManager:
             raise
         gen.detach()
         safe("anthropic.hook", self._hook, stream, gen, False)
+        gen.idle()
         return stream
 
     def __exit__(self, *exc: Any) -> Any:
@@ -350,9 +365,11 @@ class _StreamManager:
                 safe("anthropic.stream_end", self._proxy._end, exc[1] if isinstance(exc[1], Exception) else None)
 
     async def __aenter__(self) -> Any:
+        begun = time.perf_counter_ns()
         gen = safe("anthropic.start", _start, self._resource, self._kwargs, True)
         if gen is None or not gen.active:
             return await self._manager.__aenter__()
+        gen.working(begun)
         gen.attach()
         try:
             stream = await self._manager.__aenter__()
@@ -362,6 +379,7 @@ class _StreamManager:
             raise
         gen.detach()
         safe("anthropic.hook", self._hook, stream, gen, True)
+        gen.idle()
         return stream
 
     async def __aexit__(self, *exc: Any) -> Any:

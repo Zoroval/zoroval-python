@@ -4,7 +4,7 @@ The Zoroval Python SDK. It sends your LLM app's traces to Zoroval as whole conve
 
 - One line to start. OpenAI and Anthropic calls are traced automatically.
 - One trace per conversation.
-- Safe for production: it never raises into your code and never slows a request.
+- Safe for production: it never raises into your code, and it processes and sends traces in the background. See [Speed](#speed).
 - Keeps your current tracing. No rip and replace.
 
 ## Install and set up
@@ -74,9 +74,22 @@ with zoroval.trace("nightly-report"):
 | `zoroval.turn(input=None)` | One user turn. |
 | `zoroval.trace(name=None)` | One run of an agent or job. |
 | `@zoroval.step`, `@zoroval.tool` | A custom step or tool run. |
-| `zoroval.flush()` | Sends what is queued. Call it at the end of serverless handlers. |
+| `zoroval.flush()` | Sends what is queued. Call it at the end of serverless handlers, and `zoroval.flush(60)` at the end of batch jobs. |
 
 Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`.
+
+## Speed
+
+Before a request leaves, Zoroval typically adds less than 1 ms, for prompts up to 1 MB, with built-in redaction on or off. During the call it only keeps a copy of your message list. Building the trace, redaction and sending happen on a background thread, after the call. In a streamed reply each chunk takes about 0.01 ms.
+
+Four cases differ:
+
+- **Another exporter reads the same spans.** When your app has its own OpenTelemetry provider, or adds a span processor to ours, prompts are processed during the call, so that your exporter gets complete, redacted spans. That adds 1 to 2 ms for 100 KB and about 4 ms for 1 MB, or 10 to 15 ms per 100 KB with `redact="basic"`.
+- **Your own `redact` function.** Prompts are then processed during the call, and the function's own time is added.
+- **Many large prompts at once.** Python threads share one interpreter, so background work can briefly delay other threads: usually a few milliseconds, and up to about 20 ms when `redact="basic"` reads a single 1 MB message. If prompts arrive faster than they can be processed, the oldest traces are dropped and counted in `zoroval.status()`. Your calls do not wait.
+- **`zoroval.flush()` and process exit** wait for the background work, up to their timeout: 5 seconds unless you set another. A batch job that sends many large prompts should call `zoroval.flush(60)` before it ends, or the traces still waiting are lost. The SDK then logs how many, and counts them in `zoroval.status()`.
+
+Each model call's span carries `zoroval.sdk.overhead_us`, the time the SDK took inside that call. Measure it on your machine with [benchmarks/call_overhead.py](https://github.com/Zoroval/zoroval-python/blob/main/benchmarks/call_overhead.py).
 
 ## Privacy
 
@@ -105,9 +118,10 @@ It does not find names, addresses, health details, bank account or UPI IDs, land
 
 **Your own function:** `zoroval.init(redact=fn)` passes each prompt, output and tool call through `fn`. To use both, `zoroval.init(redact=["basic", fn])`: the built-in runs first and `fn` gets its output. If `fn` raises or returns `None`, that field is dropped, never sent raw.
 
-- Redaction also covers the standard prompt and output fields of other tools' spans. The built-in also cleans metadata and error messages. User ids, conversation ids, tags and span names are sent as you set them.
+- Redaction also covers the standard prompt and output fields of other tools' spans. Both the built-in and your own function also cover metadata, error messages and stop sequences; your function gets a string for each error message and stop sequence. User ids, conversation ids, tags and span names are sent as you set them.
 - While redaction is on, GenAI log events are not sent.
-- Redaction runs in your process. The built-in adds about 15 ms per 100 KB of text on a laptop, and nothing when it is off.
+- Redaction runs in your process, normally on a background thread. The built-in needs 10 to 15 ms of processor time per 100 KB of text on a laptop, and none when it is off. See [Speed](#speed).
+- Your own function runs during the call, on the calling thread, so it can read the state of the request. It adds its own time to the call.
 - Only LLM spans are sent. Your app's HTTP, database and other spans stay with you.
 
 ## License

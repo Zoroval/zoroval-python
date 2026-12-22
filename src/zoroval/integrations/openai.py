@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import functools
 import json
+import time
 from typing import Any, Optional
 
 from .. import _context, _json
+from .._deferred import breathe
 from .._util import internal_error
 from ._common import (MARK, AsyncStream, Generation, SyncStream, client_host, foreign_wrapper, get, given,
                       hook_raw_response, is_ours, needs_parse_hook, media_part, provider_from_host, safe, strip_inline_media, text_part,
@@ -73,7 +75,8 @@ def _request_attributes(resource: Any, kwargs: dict) -> dict[str, Any]:
             attrs[name] = value
     stop = get(kwargs, "stop")
     if stop:
-        attrs["gen_ai.request.stop_sequences"] = [stop] if isinstance(stop, str) else [str(s) for s in stop]
+        attrs["gen_ai.request.stop_sequences"] = [
+            _context.scrub_text(str(s)) for s in ([stop] if isinstance(stop, str) else stop)]
     return attrs
 
 
@@ -107,6 +110,7 @@ def _content_parts(content: Any) -> list[dict]:
 def chat_input_messages(messages: Any) -> list[dict]:
     out = []
     for msg in messages or []:
+        breathe()
         role = get(msg, "role")
         if role in ("tool", "function"):
             parts = [{"type": "tool_call_response", "id": get(msg, "tool_call_id"),
@@ -186,10 +190,10 @@ def _chat_start(resource: Any, kwargs: dict) -> Generation:
     gen = Generation(provider=_provider_name(resource), model=get(kwargs, "model"),
                      request_attributes=_request_attributes(resource, kwargs))
     if gen.active:
-        gen.content("gen_ai.input.messages", chat_input_messages(get(kwargs, "messages")))
+        gen.content("gen_ai.input.messages", get(kwargs, "messages") or [], chat_input_messages)
         tools = get(kwargs, "tools")
         if tools:
-            gen.content("gen_ai.tool.definitions", _json.to_plain(list(tools)))
+            gen.content("gen_ai.tool.definitions", list(tools), _json.to_plain)
     return gen
 
 
@@ -363,6 +367,7 @@ def responses_input_messages(value: Any) -> list[dict]:
         return [{"role": "user", "parts": [text_part(value)]}]
     out = []
     for item in value:
+        breathe()
         kind = get(item, "type")
         if kind == "function_call":
             out.append({"role": "assistant", "parts": [{"type": "tool_call", "id": get(item, "call_id"),
@@ -448,10 +453,10 @@ def _responses_start(resource: Any, kwargs: dict) -> Generation:
         instructions = get(kwargs, "instructions")
         if instructions:
             gen.content("gen_ai.system_instructions", [text_part(instructions)])
-        gen.content("gen_ai.input.messages", responses_input_messages(get(kwargs, "input")))
+        gen.content("gen_ai.input.messages", get(kwargs, "input") or [], responses_input_messages)
         tools = get(kwargs, "tools")
         if tools:
-            gen.content("gen_ai.tool.definitions", _json.to_plain(list(tools)))
+            gen.content("gen_ai.tool.definitions", list(tools), _json.to_plain)
     return gen
 
 
@@ -471,7 +476,8 @@ def _responses_finish(gen: Generation, response: Any, error: Optional[BaseExcept
         gen.set("error.type", str(get(err, "code") or "response_failed"))
         from opentelemetry.trace import Status, StatusCode
         if gen.span is not None:
-            gen.span.set_status(Status(StatusCode.ERROR, str(get(err, "message") or "response failed")[:32768]))
+            gen.span.set_status(Status(
+                StatusCode.ERROR, _context.scrub_text(str(get(err, "message") or "response failed")[:32768])))
     gen.finish(response_id=get(response, "id"), model=get(response, "model"),
                finish_reasons=[reason] if reason else [], output_messages=outputs, tool_calls=calls,
                usage=_responses_usage(get(response, "usage")), error=error)
@@ -514,7 +520,8 @@ class _ResponsesStreamState:
             messages = [{"role": "assistant", "parts": [text_part("".join(self.text))]}]
         if self.error is not None and error is None and self.gen.span is not None:
             from opentelemetry.trace import Status, StatusCode
-            self.gen.span.set_status(Status(StatusCode.ERROR, str(get(self.error, "message") or "stream error")))
+            self.gen.span.set_status(Status(
+                StatusCode.ERROR, _context.scrub_text(str(get(self.error, "message") or "stream error")[:32768])))
         outputs = list(messages) or [{"role": "assistant", "parts": []}]
         outputs[-1] = dict(outputs[-1], finish_reason="incomplete")
         self.gen.finish(response_id=self.id, model=self.model, finish_reasons=["incomplete"],
@@ -528,9 +535,11 @@ def _wrap_sync(original: Any, start: Any, finish: Any, state_cls: Any, owner: ty
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         if wrapped_over(owner, method, wrapper) or _client_request_wrapped(self):
             return original(self, *args, **kwargs)
+        begun = time.perf_counter_ns()
         gen = safe("openai.start", start, self, kwargs)
         if gen is None or not gen.active:
             return original(self, *args, **kwargs)
+        gen.working(begun)
         gen.attach()
         try:
             result = original(self, *args, **kwargs)
@@ -552,6 +561,8 @@ def _wrap_sync(original: Any, start: Any, finish: Any, state_cls: Any, owner: ty
         except Exception as error:  # noqa: BLE001
             internal_error("openai.finish", error)
             safe("openai.end", gen.finish)
+        finally:
+            gen.idle()
         return result
 
     setattr(wrapper, MARK, True)
@@ -563,9 +574,11 @@ def _wrap_async(original: Any, start: Any, finish: Any, state_cls: Any, owner: t
     async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         if wrapped_over(owner, method, wrapper) or _client_request_wrapped(self):
             return await original(self, *args, **kwargs)
+        begun = time.perf_counter_ns()
         gen = safe("openai.start", start, self, kwargs)
         if gen is None or not gen.active:
             return await original(self, *args, **kwargs)
+        gen.working(begun)
         gen.attach()
         try:
             result = await original(self, *args, **kwargs)
@@ -587,6 +600,8 @@ def _wrap_async(original: Any, start: Any, finish: Any, state_cls: Any, owner: t
         except Exception as error:  # noqa: BLE001
             internal_error("openai.finish", error)
             safe("openai.end", gen.finish)
+        finally:
+            gen.idle()
         return result
 
     setattr(wrapper, MARK, True)

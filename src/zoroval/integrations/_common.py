@@ -20,12 +20,12 @@ from opentelemetry import trace as otel_trace
 from opentelemetry.trace import SpanKind
 
 from .. import _context, _json, _state
+from .._deferred import NOT_GIVEN_NAMES
 from .._json import apply_redact
 from .._util import internal_error
 from .._version import SCOPE_NAME
 
 MARK = "__zoroval_wrapped__"
-NOT_GIVEN_NAMES = {"NotGiven", "Omit", "_NotGiven", "_Omit"}
 
 
 def given(value: Any) -> bool:
@@ -150,11 +150,30 @@ def wrapped_over(owner: type, method: str, ours: Any) -> bool:
     return current is not None and current is not ours and not is_ours(current)
 
 
+def _tool_calls_field(tool_calls: Any, cfg: Any) -> _json.Captured:
+    redacted = False
+    calls = []
+    for c in tool_calls:
+        call = {"id": c.get("id"), "name": c.get("name")}
+        arguments = c.get("arguments")
+        if arguments is not None:
+            arguments, changed, ok = apply_redact(cfg.redact, arguments)
+            redacted = redacted or changed
+            if ok:
+                call["arguments"] = arguments
+        calls.append(call)
+    text, cut = _json.fit(_json.dumps(calls), cfg.max_content_bytes)
+    return _json.Captured(text, redacted, cut)
+
+
 class Generation:
     """One LLM call as a GenAI semconv CLIENT span."""
 
     def __init__(self, *, provider: str, model: Any, operation: str = "chat",
                  request_attributes: Optional[dict] = None) -> None:
+        # Our own time inside the call, in ns: it runs from working() to idle().
+        self._own = 0
+        self._since: Optional[int] = time.perf_counter_ns()
         self.span: Any = None
         self.token: Any = None
         self.started = time.monotonic()
@@ -188,12 +207,25 @@ class Generation:
     def active(self) -> bool:
         return self.span is not None
 
+    def working(self, since: Optional[int] = None) -> None:
+        """Our code runs from now, or from `since`, until idle()."""
+        if since is not None or self._since is None:
+            self._since = since or time.perf_counter_ns()
+
+    def idle(self) -> None:
+        """The provider's or the app's code runs from now on."""
+        if self._since is not None:
+            self._own += time.perf_counter_ns() - self._since
+            self._since = None
+
     # context of the provider call, so its own spans and HTTP spans become children
     def attach(self) -> None:
         if self.span is not None:
             self.token = otel_context.attach(otel_trace.set_span_in_context(self.span))
+            self.idle()
 
     def detach(self) -> None:
+        self.working()
         if self.token is not None:
             try:
                 otel_context.detach(self.token)
@@ -201,9 +233,10 @@ class Generation:
                 pass
             self.token = None
 
-    def content(self, key: str, value: Any) -> None:
+    def content(self, key: str, value: Any, build: Optional[Callable[[Any], Any]] = None) -> None:
+        """Record `build(value)`. `value` is what the app passed: it is copied, and built later."""
         if self.span is not None and value is not None:
-            _context.set_content(self.span, key, value)
+            _context.set_content(self.span, key, value, build=build)
 
     def set(self, key: str, value: Any) -> None:
         if self.span is not None and value is not None:
@@ -236,35 +269,20 @@ class Generation:
             if output_messages:
                 _context.set_content(span, "gen_ai.output.messages", output_messages)
             if tool_calls:
-                allowed = _context.content_allowed(span)
-                state = _state.get()
-                redact = state.cfg.redact if state else None
-                redacted = False
-                calls = []
-                for c in tool_calls:
-                    call = {"id": c.get("id"), "name": c.get("name")}
-                    arguments = c.get("arguments")
-                    if allowed and arguments is not None:
-                        arguments, changed, ok = apply_redact(redact, arguments)
-                        redacted = redacted or changed
-                        if ok:
-                            call["arguments"] = arguments
-                    calls.append(call)
-                if redacted:
-                    span.set_attribute(_context.REDACTED, True)
-                limit = state.cfg.max_content_bytes if state else 1 << 20
-                text, cut = _json.fit(_json.dumps(calls), limit)
-                span.set_attribute("zoroval.tool_calls", text)
-                if cut:
-                    _context.add_truncated(span, cut)
+                # Now, not later: the app may run the tool as soon as it has the reply.
                 _context.register_tool_calls(span, tool_calls)
+                if not _context.content_allowed(span):
+                    tool_calls = [{"id": c.get("id"), "name": c.get("name")} for c in tool_calls]
+                _context.set_field(span, "zoroval.tool_calls", tool_calls, _tool_calls_field)
             if error is not None:
                 _context.record_error(span, error)
         except Exception as inner:  # noqa: BLE001
             internal_error("generation.finish", inner)
         finally:
             try:
-                span.end()
+                self.idle()
+                span.set_attribute(_context.OVERHEAD, min(self._own // 1000, 60_000_000))
+                _context.end_span(span)
             except Exception as inner:  # noqa: BLE001
                 internal_error("generation.end", inner)
 
@@ -309,6 +327,7 @@ class SyncStream(_ProxyBase):
         if object.__getattribute__(self, "_ended"):
             return
         object.__setattr__(self, "_ended", True)
+        object.__getattribute__(self, "_gen").working()
         safe("stream.finish", object.__getattribute__(self, "_finish_cb"), error)
 
     def __iter__(self) -> "SyncStream":
@@ -327,8 +346,11 @@ class SyncStream(_ProxyBase):
         except Exception as error:
             self._end(error)
             raise
-        object.__getattribute__(self, "_gen").mark_first_chunk()
+        gen = object.__getattribute__(self, "_gen")
+        gen.working()
+        gen.mark_first_chunk()
         safe("stream.observe", object.__getattribute__(self, "_observe"), event)
+        gen.idle()
         return event
 
     def __enter__(self) -> "SyncStream":
@@ -373,6 +395,7 @@ class AsyncStream(_ProxyBase):
         if object.__getattribute__(self, "_ended"):
             return
         object.__setattr__(self, "_ended", True)
+        object.__getattribute__(self, "_gen").working()
         safe("stream.finish", object.__getattribute__(self, "_finish_cb"), error)
 
     def __aiter__(self) -> "AsyncStream":
@@ -391,8 +414,11 @@ class AsyncStream(_ProxyBase):
         except Exception as error:
             self._end(error)
             raise
-        object.__getattribute__(self, "_gen").mark_first_chunk()
+        gen = object.__getattribute__(self, "_gen")
+        gen.working()
+        gen.mark_first_chunk()
         safe("stream.observe", object.__getattribute__(self, "_observe"), event)
+        gen.idle()
         return event
 
     async def __aenter__(self) -> "AsyncStream":
@@ -527,6 +553,7 @@ def hook_raw_response(response: Any, gen: Generation, state_factory: Callable[[G
             return holder["proxy"]
         if gen.done:
             return parsed
+        gen.working()
         holder["parsed"], holder["proxy"] = parsed, parsed
         if _is_sdk_stream(parsed):
             state = state_factory(gen)
@@ -534,6 +561,7 @@ def hook_raw_response(response: Any, gen: Generation, state_factory: Callable[[G
         else:
             safe("raw_response.finish", finish_final, gen, parsed)
             gen.finish()
+        gen.idle()
         return holder["proxy"]
 
     if callable(original_parse):

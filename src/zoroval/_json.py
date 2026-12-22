@@ -13,6 +13,7 @@ import enum
 import json
 from typing import Any, Callable, NamedTuple, Optional
 
+from ._deferred import breathe, paced
 from ._util import COUNTERS, log_once
 
 _NO_REDACT = object()
@@ -52,6 +53,17 @@ def _default(value: Any) -> Any:
 
 def dumps(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, default=_default, separators=(",", ":"))
+
+
+def _dumps_paced(value: Any) -> str:
+    """dumps(), one list item at a time on the export thread, so the app's threads can run in between."""
+    if type(value) is not list or not paced():
+        return dumps(value)
+    out = []
+    for item in value:
+        out.append(dumps(item))
+        breathe()
+    return "[" + ",".join(out) + "]"
 
 
 def to_plain(value: Any) -> Any:
@@ -135,7 +147,7 @@ def capture(value: Any, *, redact: Optional[Callable[[Any], Any]], limit: int) -
     if not ok:
         return Captured(None, True, 0)
     try:
-        text = dumps(value)
+        text = _dumps_paced(value)
     except Exception as error:  # noqa: BLE001  (a value that cannot be serialized is not sent)
         COUNTERS.add("unserializable_fields")
         log_once(f"dumps:{type(error).__name__}",

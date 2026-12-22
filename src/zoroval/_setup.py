@@ -30,6 +30,7 @@ _LOCK = threading.Lock()
 _hook_installed = False
 _original_set_provider: Optional[Callable[..., Any]] = None
 _atexit_registered = False
+_own_tracer_provider: Any = None   # the provider Zoroval created, if it did
 
 
 def _sdk_provider_class() -> Any:
@@ -183,6 +184,9 @@ def _attach_logs(cfg: _config.Config, transport: Transport) -> Any:
         def force_flush(self, timeout_millis: int = 30000) -> bool:
             return True
 
+    # Before OpenTelemetry 1.35 the method is named `emit`.
+    queue_record = getattr(BatchLogRecordProcessor, "on_emit", None) or BatchLogRecordProcessor.emit
+
     class _GenAIOnly(BatchLogRecordProcessor):  # type: ignore[misc]
         def on_emit(self, log_data: Any) -> None:
             try:
@@ -190,7 +194,7 @@ def _attach_logs(cfg: _config.Config, transport: Transport) -> Any:
                 name = getattr(record, "event_name", None) or (getattr(record, "attributes", None) or {}).get(
                     "event.name") or ""
                 if str(name).startswith("gen_ai."):
-                    super().on_emit(log_data)
+                    queue_record(self, log_data)
             except Exception as error:  # noqa: BLE001
                 internal_error("log_emit", error)
 
@@ -227,7 +231,7 @@ def init(api_key: Optional[str] = None, *, ingest_url: Optional[str] = None, ser
 
 
 def _init(*, instrument: Any, tracer_provider: Any, **kwargs: Any) -> bool:
-    global _atexit_registered
+    global _atexit_registered, _own_tracer_provider
     with _LOCK:
         if _state.get() is not None:
             log_once("init-twice", "zoroval: init() was already called; the first configuration stays.")
@@ -280,7 +284,11 @@ def _init(*, instrument: Any, tracer_provider: Any, **kwargs: Any) -> bool:
                     provider, owns = current, False
 
         transport = Transport(cfg)
+        if owns:
+            _own_tracer_provider = provider
         processor = ZorovalSpanProcessor(cfg, transport, skip_content_when_sampled_out=owns)
+        if provider is _own_tracer_provider:   # also on init() after shutdown()
+            processor.own_provider = provider
         provider.add_span_processor(processor)
         tracer = provider.get_tracer(SCOPE_NAME, __version__)
         state = _state.State(cfg=cfg, tracer=tracer, provider=provider, owns_provider=owns,
