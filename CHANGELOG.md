@@ -3,9 +3,10 @@
 ## Unreleased
 
 - Model calls no longer wait for tracing work. Prompts, outputs, tool calls, turn inputs and metadata are copied during the call, then built, redacted and serialized on the export thread. Before the request leaves, the SDK now typically adds less than 1 ms, also for a 1 MB prompt with redaction on (it was over 100 ms).
-- When another span processor reads the same spans, or the app brings its own TracerProvider, content is still processed during the call, so other exporters get the same redacted spans as before.
-- Redaction of other tools' spans runs on the export thread.
-- A `redact` function now runs on the export thread, with the context variables of the call. Values it keeps in thread-local storage are not visible there.
+- When another span processor reads the same spans, the app brings its own TracerProvider, or it has its own `redact` function, content is still processed during the call, so other exporters get the same redacted spans as before.
+- Built-in redaction of other tools' spans runs on the export thread.
+- Your own `redact` function still runs during the call, on the calling thread.
+- Each model call's span carries `zoroval.sdk.overhead_us`, the time the SDK took inside that call.
 - When large prompts arrive faster than they can be redacted, the oldest traces are dropped and counted in `spans_dropped`. Before, the app's calls were slowed instead.
 - `redact` now also covers the error message of a failed Responses reply, `set_error("text")` and stop sequences. Your own `redact` function now also gets metadata and error messages, as the built-in did.
 - Fixed: when an app's first calls ended at the same moment on several threads, more than one export thread could start, and `flush()` or `shutdown()` could return before every trace was sent.

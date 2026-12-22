@@ -80,15 +80,16 @@ Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `
 
 ## Speed
 
-Before a request leaves, Zoroval typically adds less than 1 ms, for prompts up to 1 MB, with redaction on or off. During the call it only keeps a copy of your message list. Building the trace, redaction and sending happen on a background thread, after the call. In a streamed reply each chunk takes about 0.01 ms.
+Before a request leaves, Zoroval typically adds less than 1 ms, for prompts up to 1 MB, with built-in redaction on or off. During the call it only keeps a copy of your message list. Building the trace, redaction and sending happen on a background thread, after the call. In a streamed reply each chunk takes about 0.01 ms.
 
-Three cases differ:
+Four cases differ:
 
 - **Another exporter reads the same spans.** When your app has its own OpenTelemetry provider, or adds a span processor to ours, prompts are processed during the call, so that your exporter gets complete, redacted spans. That adds 1 to 2 ms for 100 KB and about 4 ms for 1 MB, or 10 to 15 ms per 100 KB with `redact="basic"`.
+- **Your own `redact` function.** Prompts are then processed during the call, and the function's own time is added.
 - **Many large prompts at once.** Python threads share one interpreter, so background work can briefly delay other threads: usually a few milliseconds, and up to about 20 ms when `redact="basic"` reads a single 1 MB message. If prompts arrive faster than they can be processed, the oldest traces are dropped and counted in `zoroval.status()`. Your calls do not wait.
-- **`zoroval.flush()`** waits for the background work, up to its timeout.
+- **`zoroval.flush()` and process exit** wait for the background work, up to their timeout.
 
-Measure it on your machine with [benchmarks/call_overhead.py](https://github.com/Zoroval/zoroval-python/blob/main/benchmarks/call_overhead.py).
+Each model call's span carries `zoroval.sdk.overhead_us`, the time the SDK took inside that call. Measure it on your machine with [benchmarks/call_overhead.py](https://github.com/Zoroval/zoroval-python/blob/main/benchmarks/call_overhead.py).
 
 ## Privacy
 
@@ -120,7 +121,7 @@ It does not find names, addresses, health details, bank account or UPI IDs, land
 - Redaction also covers the standard prompt and output fields of other tools' spans. Both the built-in and your own function also cover metadata, error messages and stop sequences; your function gets a string for each error message and stop sequence. User ids, conversation ids, tags and span names are sent as you set them.
 - While redaction is on, GenAI log events are not sent.
 - Redaction runs in your process, normally on a background thread. The built-in needs 10 to 15 ms of processor time per 100 KB of text on a laptop, and none when it is off. See [Speed](#speed).
-- Your own function also runs on that thread. It sees the context variables of the call, but not its thread-local values.
+- Your own function runs during the call, on the calling thread, so it can read the state of the request. It adds its own time to the call.
 - Only LLM spans are sent. Your app's HTTP, database and other spans stay with you.
 
 ## License

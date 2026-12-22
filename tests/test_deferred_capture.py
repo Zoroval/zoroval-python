@@ -1,7 +1,6 @@
 """Content is processed on the export thread when only Zoroval reads the spans. What is sent must be what
 the inline path sends, a frozen export thread must not hold a call, and no one may see raw content."""
 
-import contextvars
 import dataclasses
 import json
 import subprocess
@@ -130,8 +129,11 @@ def test_sends_what_the_inline_path_sends(app, options):
         started = app(own=own, **options)
         gens = [run_chat(), run_claude()]
         assert bool(_state.get().processor._only_reader()) is own
-        assert ("gen_ai.input.messages" in gens[0].span.attributes) is (not own and options.get("redact") is not boom)
+        inline = not own or options.get("redact") not in (None, "basic")
+        assert ("gen_ai.input.messages" in gens[0].span.attributes) is (inline and options.get("redact") is not boom)
         results.append(started.sent())
+        for name, attrs in results[-1].items():
+            assert name == "turn" or attrs.pop("zoroval.sdk.overhead_us") >= 0
         zoroval.shutdown(0.5)
     deferred, inline = results
     assert deferred == inline
@@ -156,9 +158,12 @@ def test_the_app_can_change_its_messages_after_the_call(app):
     assert len(messages) == 4 and "changed" not in json.dumps(attrs)
 
 
-def test_a_frozen_export_thread_does_not_hold_the_call(app):
+def test_a_frozen_export_thread_does_not_hold_the_call(app, monkeypatch):
     release = threading.Event()
-    started = app(redact=lambda v: release.wait(5) and v)
+    started = app()
+    processor = _state.get().processor
+    finish = processor._finish_content
+    monkeypatch.setattr(processor, "_finish_content", lambda batch: release.wait(5) and finish(batch))
     run_chat()
     threading.Thread(target=zoroval.flush, args=(3,), daemon=True).start()   # wake the export thread now
     time.sleep(0.05)
@@ -226,14 +231,85 @@ def test_tool_run_right_after_the_reply_is_linked(app):
     assert started.sent()["execute_tool pay"]["gen_ai.tool.call.id"] == "c1"
 
 
-def test_redact_function_sees_the_context_variables_of_the_call(app):
-    tenant = contextvars.ContextVar("tenant", default="none")
-    started = app(redact=lambda value: tenant.get())
-    token = tenant.set("acme")
-    with zoroval.turn("turn", input="hi"):
+def test_redact_function_runs_on_the_calling_thread(app):
+    """It may read thread-local state. Run elsewhere it would see none, and could let raw text through."""
+    local = threading.local()
+    local.hide = True
+    started = app(redact=lambda value: "[HIDDEN]" if getattr(local, "hide", False) else value)
+    run_chat()
+    span = started.provider.get_tracer("openinference.instrumentation.x").start_span("theirs")
+    span.set_attribute("input.value", SECRET)
+    span.end()
+    spans = started.sent()
+    assert len(spans) == 3 and SECRET not in json.dumps(spans)
+    assert spans["theirs"]["input.value"] == "[HIDDEN]"
+
+
+@pytest.mark.parametrize("slept", [30.0, 0.004])
+def test_a_pause_is_short_however_long_the_thread_waited(monkeypatch, slept):
+    pauses = []
+    monkeypatch.setattr(_deferred.time, "sleep", pauses.append)
+    monkeypatch.setattr(_deferred, "_pace", _deferred._Pace())
+    _deferred.set_pace(lambda: False)
+    _deferred._pace.since -= slept
+    _deferred.breathe()
+    assert len(pauses) == 1 and 0.004 <= pauses[0] <= _deferred.MAX_PAUSE_S
+
+
+def test_first_trace_after_an_idle_time_is_sent_at_once(app):
+    started = app(flush_interval=0.01)
+    with zoroval.turn("one", input="x"):
         pass
-    tenant.reset(token)
-    assert started.sent()["turn"]["zoroval.input"] == '"acme"'
+    started.sent()
+    time.sleep(1.5)
+    with zoroval.turn("two", input="x"):
+        pass
+    time.sleep(0.4)
+    assert len(started.bodies) == 2
+
+
+def test_bytes_are_not_kept(app):
+    started = app()
+    with zoroval.turn("turn", input={"pdf": b"x" * 5_000_000}) as turn:
+        ((value, _, size),) = turn.span._zoroval_deferred._fields.values()
+        assert value == {"pdf": "[5000000 bytes omitted]"} and size < 1000
+    assert started.sent()["turn"]["zoroval.input"] == '{"pdf":"[5000000 bytes omitted]"}'
+
+
+class Client:
+    """A provider client whose call takes 50 ms."""
+    _client = CLIENT._client
+
+    def create(self, **kwargs):
+        time.sleep(0.05)
+        return iter([{"choices": []}] * 3) if kwargs.get("stream") else chat_reply()
+
+
+Client.create = openai_integration._wrap_sync(Client.create, openai_integration._chat_start, openai_integration._chat_finish,
+                                              openai_integration._ChatStreamState, Client, "create")
+
+
+def test_overhead_is_our_time_inside_the_call_only(app):
+    def slow(value):
+        time.sleep(0.02)
+        return value
+
+    def overhead(**options):
+        started = app(**options)
+        Client().create(**chat_kwargs())
+        whole = started.sent()["chat m"]["zoroval.sdk.overhead_us"]
+        started.bodies.clear()
+        for _ in Client().create(**chat_kwargs(), stream=True):
+            time.sleep(0.02)   # the app's time between chunks
+        streamed = started.sent()["chat m"]["zoroval.sdk.overhead_us"]
+        zoroval.shutdown(0.5)
+        assert type(whole) is type(streamed) is int
+        return whole, streamed
+
+    assert all(0 < value < 20_000 for value in overhead())
+    # Work that is still done during the call counts: here two input fields, then the output and the tool call.
+    whole, streamed = overhead(redact=slow)
+    assert whole >= 80_000 and streamed >= 40_000
 
 
 def test_a_type_that_cannot_be_copied_is_captured_at_once(app):
@@ -314,6 +390,9 @@ def test_inline_media_is_not_kept_and_is_recorded_as_before(app):
         assert zoroval.status()["spans_dropped"] == before
         results.append(started.sent())
         zoroval.shutdown(0.5)
+    for spans in results:
+        for attrs in spans.values():
+            del attrs["zoroval.sdk.overhead_us"]
     assert results[0] == results[1]
     parts = json.loads(results[0]["chat m"]["gen_ai.input.messages"])[0]["parts"]
     assert parts[0]["content"] == kept

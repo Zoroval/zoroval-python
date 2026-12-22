@@ -10,7 +10,6 @@ finished text is put on the copy of the span that is sent.
 
 from __future__ import annotations
 
-import contextvars
 import copy
 import datetime
 import decimal
@@ -25,7 +24,7 @@ from ._util import internal_error
 MAX_DEPTH = 100
 
 # Values that cannot change: shared, not copied.
-_FIXED = frozenset({int, float, bool, type(None), bytes, datetime.datetime, datetime.date, datetime.time,
+_FIXED = frozenset({int, float, bool, type(None), datetime.datetime, datetime.date, datetime.time,
                     datetime.timedelta, uuid.UUID, decimal.Decimal})
 NOT_GIVEN_NAMES = frozenset({"NotGiven", "Omit", "_NotGiven", "_Omit"})   # the provider SDKs' "not set" objects
 
@@ -56,11 +55,12 @@ def snapshot(value: Any, *, request: bool = False) -> tuple[Any, int]:
 
 
 class _Walk:
-    __slots__ = ("size", "request", "_path")
+    __slots__ = ("size", "request", "_path", "_models")
 
     def __init__(self, request: bool) -> None:
         self.size = 0
         self.request = request
+        self._models = 0               # how many SDK models are around the current value
         self._path: set[int] = set()   # ids of the containers around the current value
 
     def copy(self, value: Any) -> Any:
@@ -70,6 +70,12 @@ class _Walk:
             return value
         if kind is dict:
             return self._dict(value)
+        if kind is bytes:
+            # Never sent: only the length is (see _json). A model may write its own bytes out as text.
+            if not self._models:
+                return f"[{len(value)} bytes omitted]"
+            self.size += len(value)
+            return value
         if kind in _FIXED:
             self.size += 8
             return value
@@ -83,7 +89,9 @@ class _Walk:
             return value
         elif hasattr(kind, "__pydantic_serializer__") and hasattr(kind, "__pydantic_fields_set__"):
             self._enter(value)
+            self._models += 1
             out = _copy_model(value, kind, self)
+            self._models -= 1
         else:
             raise CannotSnapshot(kind.__name__)
         self._path.discard(id(value))
@@ -138,11 +146,11 @@ class Deferred:
     __slots__ = ("_fields", "__weakref__")
 
     def __init__(self) -> None:
-        self._fields: dict[str, tuple] = {}   # attribute key -> (value, capture, context, size)
+        self._fields: dict[str, tuple] = {}   # attribute key -> (value, capture, size)
 
     @property
     def size(self) -> int:
-        return sum(field[3] for field in list(self._fields.values()))
+        return sum(field[2] for field in list(self._fields.values()))
 
     def add(self, key: str, value: Any, capture: Callable[[Any, Any], Any], cfg: Any, request: bool) -> bool:
         """Take a snapshot of `value` for attribute `key`. False: capture it now, it cannot be copied."""
@@ -151,17 +159,15 @@ class Deferred:
             value, size = snapshot(value, request=request)
         except Exception:  # noqa: BLE001  (unknown type, or changed by another thread meanwhile)
             return False
-        # The developer's redact function may read context variables (request, tenant) of the call.
-        context = contextvars.copy_context() if cfg.redact is not None and cfg.redact_mode != "basic" else None
-        self._fields[key] = (value, capture, context, min(size, cfg.max_content_bytes))
+        self._fields[key] = (value, capture, min(size, cfg.max_content_bytes))
         return True
 
     def captured(self, cfg: Any) -> list[tuple[str, Any]]:
         """Process every field: (key, Captured) pairs. A field that fails is left out, never sent raw."""
         out = []
-        for key, (value, capture, context, _) in list(self._fields.items()):
+        for key, (value, capture, _) in list(self._fields.items()):
             try:
-                out.append((key, context.run(capture, value, cfg) if context else capture(value, cfg)))
+                out.append((key, capture(value, cfg)))
             except Exception as error:  # noqa: BLE001
                 internal_error("deferred.capture", error)
             breathe()
@@ -183,6 +189,7 @@ class Deferred:
 # Python runs one thread at a time. A thread that wants to run waits up to 5 ms for a busy one, each time
 # it comes back from the network, so the export thread works in short slices and sleeps in between.
 SLICE_S = 0.0005
+MAX_PAUSE_S = 0.01     # never longer: a flush or the process exit may be waiting
 HANDOVER_S = 0.00005   # in a hurry: just long enough for a waiting thread to take over
 
 
@@ -200,6 +207,11 @@ def set_pace(hurry: Callable[[], bool]) -> None:
     _pace.since = time.perf_counter()
 
 
+def start_slice() -> None:
+    """The export thread begins to work: time it spent waiting or sending is not part of the slice."""
+    _pace.since = time.perf_counter()
+
+
 def paced() -> bool:
     return _pace.hurry is not None
 
@@ -212,5 +224,5 @@ def breathe() -> None:
     spent = time.perf_counter() - _pace.since
     if spent < SLICE_S:
         return
-    time.sleep(HANDOVER_S if hurry() else spent)
+    time.sleep(HANDOVER_S if hurry() else min(spent, MAX_PAUSE_S))
     _pace.since = time.perf_counter()

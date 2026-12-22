@@ -41,6 +41,7 @@ GROUPING = "zoroval.grouping"
 TEST = "zoroval.test"
 REDACTED = "zoroval.redacted"
 TRUNCATED = "zoroval.truncated_bytes"
+OVERHEAD = "zoroval.sdk.overhead_us"   # our own time inside a model call, in whole microseconds
 
 
 class _ConversationScope:

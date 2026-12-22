@@ -13,7 +13,6 @@ TracerProvider beside any other processors, so the app's own exporters are untou
 
 from __future__ import annotations
 
-import contextvars
 import copy
 import hashlib
 import os
@@ -28,7 +27,7 @@ from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor
 
 from . import _context
 from ._config import Config
-from ._deferred import Deferred, breathe, set_pace
+from ._deferred import Deferred, breathe, set_pace, start_slice
 from ._json import apply_redact
 from ._transport import WIRE_MARGIN, Transport, uuid7
 from ._util import COUNTERS, internal_error, log_once
@@ -152,14 +151,13 @@ _Item = tuple  # (span, extras, estimated size, content still to process or None
 class _Scrub:
     """Another tool's span, to go through the redact hook on the export thread."""
 
-    __slots__ = ("_processor", "_context")
+    __slots__ = ("_processor",)
 
     def __init__(self, processor: "ZorovalSpanProcessor") -> None:
         self._processor = processor
-        self._context = contextvars.copy_context()   # the redact hook may read the call's context variables
 
     def finish(self, span: ReadableSpan, cfg: Config) -> ReadableSpan:
-        return self._context.run(self._processor._scrub, span)
+        return self._processor._scrub(span)
 
 
 class _Batch:
@@ -195,6 +193,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         self._generations = _Bounded(_MAX_NOTES)    # our generation span ids
         # span id -> its content still to process. The span itself holds the only strong reference.
         self._deferred: "weakref.WeakValueDictionary[int, Deferred]" = weakref.WeakValueDictionary()
+        self._own_redact = "function" in (cfg.redact_mode or ("function" if cfg.redact else ""))
         self.own_provider: Any = None               # the TracerProvider, when Zoroval created it
         self._init_runtime()
         _LIVE.add(self)
@@ -260,8 +259,9 @@ class ZorovalSpanProcessor(SpanProcessor):
 
     def deferred(self, span: Any) -> Optional[Deferred]:
         """Where to keep this span's content until the export thread processes it. None: do it now,
-        because another exporter reads the span when it ends and must find its (redacted) content."""
-        if not self._only_reader():
+        because another exporter reads the span when it ends and must find its (redacted) content, or
+        because the app has its own redact function, which may read thread-local or other call state."""
+        if self._own_redact or not self._only_reader():
             return None
         span_id = span.get_span_context().span_id
         found = self._deferred.get(span_id)
@@ -339,6 +339,9 @@ class ZorovalSpanProcessor(SpanProcessor):
         size = estimate_size(span)
         if work is not None:
             size += work.size
+        elif self._own_redact:
+            span = self._scrub(span)
+            size = estimate_size(span)
         elif self.cfg.redact is not None and span.instrumentation_scope is not None \
                 and span.instrumentation_scope.name != SCOPE_NAME:
             work = _Scrub(self)
@@ -485,6 +488,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         """Build, redact and serialize the content of a batch, once per span. False: out of time."""
         done: Deque[_Item] = deque()
         complete = True
+        start_slice()
         while batch.items:
             item = batch.items[0]
             work = item[3] if len(item) > 3 else None

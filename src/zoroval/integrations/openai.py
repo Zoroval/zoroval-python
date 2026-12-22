@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import json
+import time
 from typing import Any, Optional
 
 from .. import _context, _json
@@ -534,9 +535,11 @@ def _wrap_sync(original: Any, start: Any, finish: Any, state_cls: Any, owner: ty
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         if wrapped_over(owner, method, wrapper) or _client_request_wrapped(self):
             return original(self, *args, **kwargs)
+        begun = time.perf_counter_ns()
         gen = safe("openai.start", start, self, kwargs)
         if gen is None or not gen.active:
             return original(self, *args, **kwargs)
+        gen.working(begun)
         gen.attach()
         try:
             result = original(self, *args, **kwargs)
@@ -558,6 +561,8 @@ def _wrap_sync(original: Any, start: Any, finish: Any, state_cls: Any, owner: ty
         except Exception as error:  # noqa: BLE001
             internal_error("openai.finish", error)
             safe("openai.end", gen.finish)
+        finally:
+            gen.idle()
         return result
 
     setattr(wrapper, MARK, True)
@@ -569,9 +574,11 @@ def _wrap_async(original: Any, start: Any, finish: Any, state_cls: Any, owner: t
     async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         if wrapped_over(owner, method, wrapper) or _client_request_wrapped(self):
             return await original(self, *args, **kwargs)
+        begun = time.perf_counter_ns()
         gen = safe("openai.start", start, self, kwargs)
         if gen is None or not gen.active:
             return await original(self, *args, **kwargs)
+        gen.working(begun)
         gen.attach()
         try:
             result = await original(self, *args, **kwargs)
@@ -593,6 +600,8 @@ def _wrap_async(original: Any, start: Any, finish: Any, state_cls: Any, owner: t
         except Exception as error:  # noqa: BLE001
             internal_error("openai.finish", error)
             safe("openai.end", gen.finish)
+        finally:
+            gen.idle()
         return result
 
     setattr(wrapper, MARK, True)

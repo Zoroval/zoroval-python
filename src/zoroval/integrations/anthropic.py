@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import json
+import time
 from typing import Any, Optional
 
 from .. import _context, _json
@@ -250,9 +251,11 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
             if wrapped_over(owner, method, async_wrapper):
                 return await original(self, *args, **kwargs)
+            begun = time.perf_counter_ns()
             gen = safe("anthropic.start", _start, self, kwargs)
             if gen is None or not gen.active:
                 return await original(self, *args, **kwargs)
+            gen.working(begun)
             gen.attach()
             try:
                 result = await original(self, *args, **kwargs)
@@ -274,6 +277,8 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
             except Exception as error:  # noqa: BLE001
                 internal_error("anthropic.finish", error)
                 safe("anthropic.end", gen.finish)
+            finally:
+                gen.idle()
             return result
         setattr(async_wrapper, MARK, True)
         return async_wrapper
@@ -282,9 +287,11 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         if wrapped_over(owner, method, wrapper):
             return original(self, *args, **kwargs)
+        begun = time.perf_counter_ns()
         gen = safe("anthropic.start", _start, self, kwargs)
         if gen is None or not gen.active:
             return original(self, *args, **kwargs)
+        gen.working(begun)
         gen.attach()
         try:
             result = original(self, *args, **kwargs)
@@ -306,6 +313,8 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
         except Exception as error:  # noqa: BLE001
             internal_error("anthropic.finish", error)
             safe("anthropic.end", gen.finish)
+        finally:
+            gen.idle()
         return result
     setattr(wrapper, MARK, True)
     return wrapper
@@ -331,9 +340,11 @@ class _StreamManager:
         self._proxy = proxy
 
     def __enter__(self) -> Any:
+        begun = time.perf_counter_ns()
         gen = safe("anthropic.start", _start, self._resource, self._kwargs, True)
         if gen is None or not gen.active:
             return self._manager.__enter__()
+        gen.working(begun)
         gen.attach()
         try:
             stream = self._manager.__enter__()
@@ -343,6 +354,7 @@ class _StreamManager:
             raise
         gen.detach()
         safe("anthropic.hook", self._hook, stream, gen, False)
+        gen.idle()
         return stream
 
     def __exit__(self, *exc: Any) -> Any:
@@ -353,9 +365,11 @@ class _StreamManager:
                 safe("anthropic.stream_end", self._proxy._end, exc[1] if isinstance(exc[1], Exception) else None)
 
     async def __aenter__(self) -> Any:
+        begun = time.perf_counter_ns()
         gen = safe("anthropic.start", _start, self._resource, self._kwargs, True)
         if gen is None or not gen.active:
             return await self._manager.__aenter__()
+        gen.working(begun)
         gen.attach()
         try:
             stream = await self._manager.__aenter__()
@@ -365,6 +379,7 @@ class _StreamManager:
             raise
         gen.detach()
         safe("anthropic.hook", self._hook, stream, gen, True)
+        gen.idle()
         return stream
 
     async def __aexit__(self, *exc: Any) -> Any:

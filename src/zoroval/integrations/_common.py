@@ -171,6 +171,9 @@ class Generation:
 
     def __init__(self, *, provider: str, model: Any, operation: str = "chat",
                  request_attributes: Optional[dict] = None) -> None:
+        # Our own time inside the call, in ns: it runs from working() to idle().
+        self._own = 0
+        self._since: Optional[int] = time.perf_counter_ns()
         self.span: Any = None
         self.token: Any = None
         self.started = time.monotonic()
@@ -204,12 +207,25 @@ class Generation:
     def active(self) -> bool:
         return self.span is not None
 
+    def working(self, since: Optional[int] = None) -> None:
+        """Our code runs from now, or from `since`, until idle()."""
+        if since is not None or self._since is None:
+            self._since = since or time.perf_counter_ns()
+
+    def idle(self) -> None:
+        """The provider's or the app's code runs from now on."""
+        if self._since is not None:
+            self._own += time.perf_counter_ns() - self._since
+            self._since = None
+
     # context of the provider call, so its own spans and HTTP spans become children
     def attach(self) -> None:
         if self.span is not None:
             self.token = otel_context.attach(otel_trace.set_span_in_context(self.span))
+            self.idle()
 
     def detach(self) -> None:
+        self.working()
         if self.token is not None:
             try:
                 otel_context.detach(self.token)
@@ -264,6 +280,8 @@ class Generation:
             internal_error("generation.finish", inner)
         finally:
             try:
+                self.idle()
+                span.set_attribute(_context.OVERHEAD, min(self._own // 1000, 60_000_000))
                 _context.end_span(span)
             except Exception as inner:  # noqa: BLE001
                 internal_error("generation.end", inner)
@@ -309,6 +327,7 @@ class SyncStream(_ProxyBase):
         if object.__getattribute__(self, "_ended"):
             return
         object.__setattr__(self, "_ended", True)
+        object.__getattribute__(self, "_gen").working()
         safe("stream.finish", object.__getattribute__(self, "_finish_cb"), error)
 
     def __iter__(self) -> "SyncStream":
@@ -327,8 +346,11 @@ class SyncStream(_ProxyBase):
         except Exception as error:
             self._end(error)
             raise
-        object.__getattribute__(self, "_gen").mark_first_chunk()
+        gen = object.__getattribute__(self, "_gen")
+        gen.working()
+        gen.mark_first_chunk()
         safe("stream.observe", object.__getattribute__(self, "_observe"), event)
+        gen.idle()
         return event
 
     def __enter__(self) -> "SyncStream":
@@ -373,6 +395,7 @@ class AsyncStream(_ProxyBase):
         if object.__getattribute__(self, "_ended"):
             return
         object.__setattr__(self, "_ended", True)
+        object.__getattribute__(self, "_gen").working()
         safe("stream.finish", object.__getattribute__(self, "_finish_cb"), error)
 
     def __aiter__(self) -> "AsyncStream":
@@ -391,8 +414,11 @@ class AsyncStream(_ProxyBase):
         except Exception as error:
             self._end(error)
             raise
-        object.__getattribute__(self, "_gen").mark_first_chunk()
+        gen = object.__getattribute__(self, "_gen")
+        gen.working()
+        gen.mark_first_chunk()
         safe("stream.observe", object.__getattribute__(self, "_observe"), event)
+        gen.idle()
         return event
 
     async def __aenter__(self) -> "AsyncStream":
@@ -527,6 +553,7 @@ def hook_raw_response(response: Any, gen: Generation, state_factory: Callable[[G
             return holder["proxy"]
         if gen.done:
             return parsed
+        gen.working()
         holder["parsed"], holder["proxy"] = parsed, parsed
         if _is_sdk_stream(parsed):
             state = state_factory(gen)
@@ -534,6 +561,7 @@ def hook_raw_response(response: Any, gen: Generation, state_factory: Callable[[G
         else:
             safe("raw_response.finish", finish_final, gen, parsed)
             gen.finish()
+        gen.idle()
         return holder["proxy"]
 
     if callable(original_parse):

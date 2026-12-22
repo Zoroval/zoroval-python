@@ -12,7 +12,7 @@ import re
 from importlib import resources
 from typing import Any, Callable, Optional
 
-from ._deferred import breathe
+from ._deferred import breathe, paced
 
 BUILTIN_NAMES = ("basic",)
 MAX_DEPTH = 200          # nested containers deeper than this are not scanned: the field is dropped
@@ -133,8 +133,10 @@ def redact_text(text: str, rs: Optional[Rules] = None, key: Optional[str] = None
     same = shadow is text
     passed: dict[Any, bool] = {}
     context = key.lower() + ": " if key else ""
+    share = paced()
     for rule in rs.rules:
-        breathe()
+        if share:
+            breathe()
         pre = rule.prefilter
         if pre is not None:
             hit = passed.get(pre.pattern)
