@@ -108,3 +108,20 @@ def test_init_again_after_shutdown():
     zoroval.shutdown(0.5)
     print("OK")
     """)
+
+
+def test_genai_log_events_are_sent_and_other_records_are_not():
+    run("""
+    from zoroval._transport import Transport
+    sent = []
+    encode = Transport.encode_logs
+    Transport.encode_logs = lambda self, batch: sent.extend(item.log_record for item in batch) or encode(self, batch)
+    assert init()
+    log = get_logger_provider().get_logger("instrumentor")
+    log.emit(LogRecord(timestamp=1, body="mine", attributes={"event.name": "app.event"}))
+    log.emit(LogRecord(timestamp=1, body="prompt", attributes={"event.name": "gen_ai.user.message"}))
+    _state.get().log_processor.force_flush(5000)
+    assert [record.body for record in sent] == ["prompt"], sent
+    zoroval.shutdown(0.5)
+    print("OK")
+    """)

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: with OpenTelemetry 1.30 to 1.34, GenAI log events (prompts and replies from instrumentors that log them) were never sent.
+
 ## 0.3.2
 
 - Fixed: with OpenTelemetry 1.46 or newer, an app that set its own LoggerProvider after `zoroval.init()` was refused and its log exporters received nothing. They receive log records again, as with older versions.

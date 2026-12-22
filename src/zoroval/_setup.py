@@ -183,6 +183,9 @@ def _attach_logs(cfg: _config.Config, transport: Transport) -> Any:
         def force_flush(self, timeout_millis: int = 30000) -> bool:
             return True
 
+    # Before OpenTelemetry 1.35 the method is named `emit`.
+    queue_record = getattr(BatchLogRecordProcessor, "on_emit", None) or BatchLogRecordProcessor.emit
+
     class _GenAIOnly(BatchLogRecordProcessor):  # type: ignore[misc]
         def on_emit(self, log_data: Any) -> None:
             try:
@@ -190,7 +193,7 @@ def _attach_logs(cfg: _config.Config, transport: Transport) -> Any:
                 name = getattr(record, "event_name", None) or (getattr(record, "attributes", None) or {}).get(
                     "event.name") or ""
                 if str(name).startswith("gen_ai."):
-                    super().on_emit(log_data)
+                    queue_record(self, log_data)
             except Exception as error:  # noqa: BLE001
                 internal_error("log_emit", error)
 
