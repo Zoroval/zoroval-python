@@ -43,6 +43,18 @@ def get(obj: Any, key: str, default: Any = None) -> Any:
     return value if given(value) else default
 
 
+def fallback_user_attributes(*raw_candidates: Any) -> dict[str, str]:
+    """Extract a fallback user id from provider request fields when no explicit user id is active."""
+    if _context.current_user_id() is not None:
+        return {}
+    for raw in raw_candidates:
+        if isinstance(raw, (str, int)) and not isinstance(raw, bool):
+            uid = _context.normalize_user_id(raw)
+            if uid is not None:
+                return {_context.USER_ID: uid, "user.id": uid}
+    return {}
+
+
 # OpenInference's LlamaIndex handler names a span after the LLM method and sets its kind only at the end.
 _LLAMA_INDEX_LLM_METHODS = {"chat", "achat", "stream_chat", "astream_chat", "complete", "acomplete",
                             "stream_complete", "astream_complete"}

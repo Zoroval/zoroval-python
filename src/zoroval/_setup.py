@@ -207,7 +207,8 @@ def _attach_logs(cfg: _config.Config, transport: Transport) -> Any:
 
 def init(api_key: Optional[str] = None, *, ingest_url: Optional[str] = None, service_name: Optional[str] = None,
          environment: Optional[str] = None, release: Optional[str] = None,
-         redact: Any = None, sample_rate: Optional[float] = None,
+         redact: Any = None, hash_user_id: Optional[bool] = None, user_id_salt: Optional[str] = None,
+         sample_rate: Optional[float] = None,
          instrument: Any = True, tracer_provider: Any = None, enabled: Optional[bool] = None,
          **options: Any) -> bool:
     """Start Zoroval tracing. Safe to call more than once; never raises.
@@ -216,12 +217,16 @@ def init(api_key: Optional[str] = None, *, ingest_url: Optional[str] = None, ser
     instrument: True (OpenAI and Anthropic when installed), False, or a list such as ["openai"].
     redact: off by default. "basic" replaces card numbers, emails, phone numbers, Aadhaar, PAN and
     API keys with labels; a function(value) -> value runs your own; ["basic", fn] runs both, basic first.
+    hash_user_id: off by default. When True, hashes user IDs locally with HMAC-SHA256 before export.
+    user_id_salt: optional stable salt for hash_user_id (env: ZOROVAL_USER_ID_SALT). Defaults to
+    "zoroval:user_id:v1" and is never derived from ZOROVAL_INGEST_KEY.
     sample_rate: head sampling, 0.0 to 1.0, kept whole per conversation (or per trace).
     Returns True when tracing is active.
     """
     try:
         return _init(api_key=api_key, ingest_url=ingest_url, service_name=service_name, environment=environment,
-                     release=release, redact=redact, sample_rate=sample_rate,
+                     release=release, redact=redact, hash_user_id=hash_user_id, user_id_salt=user_id_salt,
+                     sample_rate=sample_rate,
                      instrument=instrument, tracer_provider=tracer_provider, enabled=enabled, **options)
     except TypeError:
         raise  # a wrong argument name is a coding error the developer must see
@@ -407,4 +412,5 @@ def status() -> dict[str, Any]:
         out["export_resumes_in_s"] = round(state.transport.hold_remaining(), 1)
         out["sample_rate"] = state.cfg.sample_rate
         out["redact"] = state.cfg.redact_mode
+        out["hash_user_id"] = state.cfg.hash_user_id
     return out

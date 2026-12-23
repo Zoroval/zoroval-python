@@ -15,9 +15,9 @@ from typing import Any, Optional
 from .. import _context, _json
 from .._deferred import breathe
 from .._util import internal_error
-from ._common import (MARK, AsyncStream, Generation, SyncStream, client_host, foreign_wrapper, get, given,
-                      hook_raw_response, is_ours, media_part, needs_parse_hook, provider_from_host, safe,
-                      strip_inline_media, text_part, wrapped_over)
+from ._common import (MARK, AsyncStream, Generation, SyncStream, client_host, fallback_user_attributes,
+                      foreign_wrapper, get, given, hook_raw_response, is_ours, media_part, needs_parse_hook,
+                      provider_from_host, safe, strip_inline_media, text_part, wrapped_over)
 
 REQUEST_PARAMS = {
     "temperature": "gen_ai.request.temperature",
@@ -147,6 +147,8 @@ def _start(resource: Any, kwargs: dict, stream: Optional[bool] = None) -> Genera
     if get(kwargs, "stop_sequences"):
         attrs["gen_ai.request.stop_sequences"] = [
             _context.scrub_text(str(s)) for s in get(kwargs, "stop_sequences")]
+    metadata = get(kwargs, "metadata")
+    attrs.update(fallback_user_attributes(get(metadata, "user_id") if metadata is not None else None))
     gen = Generation(provider=_provider_name(resource), model=get(kwargs, "model"), request_attributes=attrs)
     if gen.active:
         system = get(kwargs, "system")

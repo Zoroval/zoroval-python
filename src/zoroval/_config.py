@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import os
 import re
 import sys
@@ -11,9 +13,11 @@ from urllib.parse import urlsplit
 
 DEFAULT_INGEST_URL = "https://ingest.zoroval.com"
 DEFAULT_APP_URL = "https://app.zoroval.com"
+DEFAULT_USER_ID_SALT = "zoroval:user_id:v1"
 ENV_KEY = "ZOROVAL_INGEST_KEY"
 
 KEY_PATTERN = re.compile(r"^zv_ingest_([a-z2-7]{12})_([0-9A-Za-z]{20,64})$")
+HASHED_USER_ID_PATTERN = re.compile(r"^u_[0-9a-f]{16}$")
 
 MIB = 1024 * 1024
 
@@ -37,6 +41,29 @@ def _env_bool(name: str, default: bool) -> bool:
     if value is None or value.strip() == "":
         return default
     return value.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _env_bool_truthy(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def format_user_id(raw: Any, *, hash_user_id: bool = False, salt: Optional[str] = None) -> Optional[str]:
+    """Normalize a user id and optionally hash it locally with HMAC-SHA256."""
+    if raw is None:
+        return None
+    value = raw.strip() if isinstance(raw, str) else str(raw).strip()
+    if not value:
+        return None
+    if not hash_user_id:
+        return value
+    if HASHED_USER_ID_PATTERN.fullmatch(value):
+        return value
+    effective_salt = salt or DEFAULT_USER_ID_SALT
+    digest = hmac.new(effective_salt.encode("utf-8"), value.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+    return f"u_{digest}"
 
 
 def _env_float(name: str, default: float) -> float:
@@ -72,6 +99,8 @@ class Config:
     legacy_capture_content: Optional[bool] = None
     sample_rate: float = 1.0
     enabled: bool = True
+    hash_user_id: bool = False
+    user_id_salt: Optional[str] = None
     # Transport and queue. Defaults follow the PoC traps (REPORT.md sections 4.3 to 4.5).
     max_queue_bytes: int = 64 * MIB
     max_queue_spans: int = 20_000
@@ -120,6 +149,11 @@ def resolve(**kwargs: Any) -> Config:
     cfg.sample_rate = float(given.pop("sample_rate", _env_float("ZOROVAL_SAMPLE_RATE", 1.0)))
     cfg.sample_rate = min(1.0, max(0.0, cfg.sample_rate))
     cfg.enabled = given.pop("enabled", _env_bool("ZOROVAL_ENABLED", True))
+    cfg.hash_user_id = bool(given.pop("hash_user_id", _env_bool_truthy("ZOROVAL_HASH_USER_ID", False)))
+    raw_salt = given.pop("user_id_salt", None)
+    if raw_salt is None:
+        raw_salt = os.environ.get("ZOROVAL_USER_ID_SALT")
+    cfg.user_id_salt = raw_salt if isinstance(raw_salt, str) and raw_salt.strip() else None
     for name, value in given.items():
         if not hasattr(cfg, name):
             raise TypeError(f"zoroval.init() got an unexpected argument {name!r}")
