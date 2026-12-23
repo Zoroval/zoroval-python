@@ -11,7 +11,7 @@ You are helping a developer send their LLM app's traces to Zoroval. Follow these
 - Do not commit. Keep a list of changed files for rollback.
 - If the prompt gave a `ZOROVAL_SETUP` value, keep it set for every `zoroval` command you run (`npx zoroval` and `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest` too).
 - Do not turn on redaction yourself. Ask the developer about it only if the code handles payments, health data or government IDs (Aadhaar, PAN, passport). The built-in is `zoroval.init(redact="basic")` in Python, `zoroval.init({ redact: "basic" })` in TypeScript and `zoroval.Init(zoroval.WithBasicRedaction())` in Go; add it only after their yes.
-- Check for a stable user or anonymous visitor ID (`user_id`, `account_id`, `visitor_id`, etc.) to pass with conversations so traces can be grouped per user. User ID hashing is off by default; if the developer wants IDs hashed locally before export, offer `hash_user_id=True` in Python, `hashUserId: true` in TypeScript or `zoroval.WithHashUserID()` in Go (with an optional stable salt independent of `ZOROVAL_INGEST_KEY`).
+- If a stable user or anonymous visitor ID (`user_id`, `account_id`, `visitor_id`, etc.) is already clearly available in the handler, pass it with `conversation()` using the default settings (raw as provided). Do not ask extra questions about `user_id` or hashing during setup; just show it in the diff. Opt-in local hashing is documented in the SDK README.
 
 ## Which SDK
 
@@ -27,9 +27,9 @@ Use the SDK for the language of the code that calls the model. Do not choose by 
 
 1. Install the package in the project's environment: `pip install zoroval` (or `uv add zoroval`, `poetry add zoroval`).
 2. Run `zoroval detect --json`. It reports the starting point (`cases`), LLM calls, possible conversation ids and env file names. It never prints values.
-3. Show the developer a short plan from the detect output and the skill. Ask which variable is the chat or conversation id if it is unclear, and check for a stable user or anonymous visitor id (`user_id`) to pass along.
+3. Show the developer a short plan from the detect output and the skill. Ask which variable is the chat or conversation id if it is unclear.
 4. Make the edits, each after a diff and a yes:
-   - `import zoroval` and `zoroval.init()` at the app entry, after any existing tracing setup and after the env file is loaded. If the app does not already load `.env` (for example with python-dotenv), add that so `ZOROVAL_INGEST_KEY` is set at startup. If the developer wants user IDs hashed locally, pass `hash_user_id=True` (optional `user_id_salt=...` or `ZOROVAL_USER_ID_SALT`).
+   - `import zoroval` and `zoroval.init()` at the app entry, after any existing tracing setup and after the env file is loaded. If the app does not already load `.env` (for example with python-dotenv), add that so `ZOROVAL_INGEST_KEY` is set at startup.
    - For chat apps: `with zoroval.conversation(chat_id, user_id=user_id):` around each chat turn (omit `user_id` if no stable user or anonymous visitor ID exists), so one chat becomes one trace.
    - For serverless handlers: `zoroval.flush()` in a `finally` at the end of each handler.
 5. If no local key is configured, run `zoroval login`. With a `ZOROVAL_SETUP` value it connects on its own. Without one, ask the developer to open the printed link, sign in, check the code and approve. The key goes into the git-ignored `.env` with mode 600. If `.env` is not git-ignored, the command refuses: show the `.gitignore` diff, get a yes, run it again.
@@ -40,9 +40,9 @@ Use the SDK for the language of the code that calls the model. Do not choose by 
 
 1. Install the package with the project's package manager: `npm install zoroval` (or `pnpm add zoroval`, `yarn add zoroval`, `bun add zoroval`).
 2. Run `npx zoroval detect --json`. It reports the starting point (`cases`), LLM calls, possible conversation ids, env file names and a `plan`. It never prints values.
-3. Show the developer a short plan from the detect output and the skill. Ask which variable is the chat or conversation id if it is unclear, and check for a stable user or anonymous visitor id (`userId`) to pass along.
+3. Show the developer a short plan from the detect output and the skill. Ask which variable is the chat or conversation id if it is unclear.
 4. Make the edits, each after a diff and a yes:
-   - `import * as zoroval from "zoroval"` and `zoroval.init()` once at app start, before the first model call. Next.js loads `.env.local` itself. For other Node apps, add loading of `.env` at startup that does not fail when the file is missing, because production gets the key from the host: `node --env-file-if-exists=.env` on Node 20.19 or 22.9 and newer, otherwise dotenv (`import "dotenv/config"`). Plain `--env-file` makes the app exit when `.env` is absent. Ask before changing a start script. If the developer wants user IDs hashed locally, pass `hashUserId: true` (optional `userIdSalt` or `ZOROVAL_USER_ID_SALT`).
+   - `import * as zoroval from "zoroval"` and `zoroval.init()` once at app start, before the first model call. Next.js loads `.env.local` itself. For other Node apps, add loading of `.env` at startup that does not fail when the file is missing, because production gets the key from the host: `node --env-file-if-exists=.env` on Node 20.19 or 22.9 and newer, otherwise dotenv (`import "dotenv/config"`). Plain `--env-file` makes the app exit when `.env` is absent. Ask before changing a start script.
    - Wrap the client: `const openai = zoroval.wrapOpenAI(new OpenAI())`. For plain `fetch` calls to OpenAI, use `zoroval.wrapFetch()` as the `fetch`; if the app calls OpenAI through its own base URL, pass `zoroval.wrapFetch(fetch, { baseURLs: [thatBase] })`.
    - For chat apps: `zoroval.conversation(chatId, { userId }, () => zoroval.turn({ input }, async (turn) => { ...; turn.setOutput(answer); }))` around each chat turn (omit `userId` if no stable user or anonymous visitor ID exists), so one chat becomes one trace.
    - Send spans before the runtime stops. Long-running Node servers need nothing. Cloudflare Workers: `export default zoroval.withZoroval({ fetch })` (no `init()` needed), and add `nodejs_als` to `compatibility_flags` in `wrangler.toml` or `wrangler.jsonc`, or turns are not grouped into chats (this is a deploy file: show the diff first). Next.js routes: `after(() => zoroval.flush())`. Other Vercel functions: `waitUntil(zoroval.flush())` from `@vercel/functions`.
@@ -56,9 +56,9 @@ Use `github.com/zoroval/zoroval-go` (Go 1.22+, standard library only; repo: http
 
 1. Install the module in the service's `go.mod`: `go get github.com/zoroval/zoroval-go`.
 2. Run `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest detect --json`. It reports `cases`, `llm_calls`, `clients`, `chat_id_candidates`, `entry_points`, `env`, `warnings` and `plan`. It never prints values.
-3. Show the developer a short plan from the detect output. Ask which variable is the chat or conversation id if it is unclear, and check for a stable user or anonymous visitor id (`zoroval.User(userID)`) to pass along.
+3. Show the developer a short plan from the detect output. Ask which variable is the chat or conversation id if it is unclear.
 4. Make the edits, each after a diff and a yes:
-   - Call `zoroval.Init()` once at startup, after the env file is loaded and before the first model call. Go does not read `.env` by itself: if the app has no other loader, add one that ignores a missing file (for example `_ = godotenv.Load()` from `github.com/joho/godotenv`) so `ZOROVAL_INGEST_KEY` is set locally; production gets the key from the host. If the developer wants user IDs hashed locally, pass `zoroval.WithHashUserID()` (optional `zoroval.WithUserIDSalt(salt)` or `ZOROVAL_USER_ID_SALT`).
+   - Call `zoroval.Init()` once at startup, after the env file is loaded and before the first model call. Go does not read `.env` by itself: if the app has no other loader, add one that ignores a missing file (for example `_ = godotenv.Load()` from `github.com/joho/godotenv`) so `ZOROVAL_INGEST_KEY` is set locally; production gets the key from the host.
    - Connect the model client:
      - `openai-go` or `anthropic-sdk-go`: pass `option.WithMiddleware(zoroval.Middleware())` to `NewClient`.
      - `go-openai`: set `cfg.HTTPClient = &http.Client{Transport: zoroval.Transport(nil)}` on `openai.DefaultConfig` and make the client with `openai.NewClientWithConfig(cfg)`.

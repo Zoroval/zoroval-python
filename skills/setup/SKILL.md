@@ -31,7 +31,7 @@ The CLIs print the same report and take the same commands. Flags match except th
 7. When you cannot tell (two possible conversation ids, an unknown framework), stop and ask.
 8. If the prompt gave a `ZOROVAL_SETUP` value, keep it set for every `zoroval` command you run.
 9. Do not turn on redaction yourself. Ask the developer about it only if the code handles payments, health data or government IDs (Aadhaar, PAN, passport). Then offer the built-in, `zoroval.init(redact="basic")` in Python, `zoroval.init({ redact: "basic" })` in TypeScript or `zoroval.Init(zoroval.WithBasicRedaction())` in Go, and add it only after their yes.
-10. Check for a stable user or anonymous visitor ID (`user_id` in Python, `userId` in TypeScript, `zoroval.User(userID)` in Go) to pass with `conversation()`. Local hashing is off by default; if the developer wants IDs hashed before export, offer `hash_user_id=True` in Python, `hashUserId: true` in TypeScript or `zoroval.WithHashUserID()` in Go (with an optional stable salt independent of `ZOROVAL_INGEST_KEY`).
+10. If a stable user or anonymous visitor ID (`user_id` in Python, `userId` in TypeScript, `zoroval.User(userID)` in Go) is already clearly available in the handler, wire it into `conversation()` using the defaults (raw as provided) and show it in the diff. Do not ask extra questions about `user_id` or hashing during setup; opt-in hashing is documented in the SDK READMEs.
 
 ## Order
 
@@ -97,9 +97,9 @@ Non-chat runs in Python (agents, batch jobs): `with zoroval.trace("job-name"):`.
 
 Detect: `openai` or `anthropic` in dependencies, LLM calls in code, no tracing package.
 
-Change (TypeScript): add `zoroval` to `package.json` (`npm install zoroval`); add `init()` at the app start and wrap the client with `wrapOpenAI` (or use `wrapFetch`); wrap the chat handler in `conversation(chatId, { userId }, ...)` and `turn()`; flush as in case 7. The chat id comes from the request, the session or the chat record (`chat_id_candidates`), and pass a stable user or anonymous visitor id as `userId` when available (opt-in local hashing: `hashUserId: true`).
+Change (TypeScript): add `zoroval` to `package.json` (`npm install zoroval`); add `init()` at the app start and wrap the client with `wrapOpenAI` (or use `wrapFetch`); wrap the chat handler in `conversation(chatId, { userId }, ...)` and `turn()`; flush as in case 7. The chat id comes from the request, the session or the chat record (`chat_id_candidates`), and pass a stable user or anonymous visitor id as `userId` by default when clearly available (no extra setup questions; omit if absent).
 
-Change (Python): add `zoroval` to the dependency file; add the entry-point snippet to the module that creates the LLM client or the app entry; wrap the chat handler in `conversation(<chat id>, user_id=<user id>)` and `turn()`. The chat id comes from the request, the session or the chat record (`chat_id_candidates`), and pass a stable user or anonymous visitor id as `user_id` when available (`user_id_candidates`; opt-in local hashing: `hash_user_id=True`). If none is clear, ask.
+Change (Python): add `zoroval` to the dependency file; add the entry-point snippet to the module that creates the LLM client or the app entry; wrap the chat handler in `conversation(<chat id>, user_id=<user id>)` and `turn()`. The chat id comes from the request, the session or the chat record (`chat_id_candidates`), and pass a stable user or anonymous visitor id as `user_id` by default when clearly available (`user_id_candidates`; no extra setup questions; omit if absent). If the conversation id is unclear, ask.
 
 Rollback: restore the files, `zoroval logout`.
 
