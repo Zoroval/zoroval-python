@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- Opt-in local HMAC-SHA256 `user_id` hashing (off by default): enable with `hash_user_id=True` or `ZOROVAL_HASH_USER_ID=1`, with optional `user_id_salt` / `ZOROVAL_USER_ID_SALT` (defaults to `"zoroval:user_id:v1"`). Outputs stable `u_<16hex>` pseudonyms shared across Zoroval SDKs.
+- Automatic provider fallback capture for OpenAI (`user` / `safety_identifier`) and Anthropic (`metadata.user_id`) when no explicit `user_id` is set in context.
+
 ## 0.4.0
 
 - Model calls no longer wait for tracing work. Prompts, outputs, tool calls, turn inputs and metadata are copied during the call, then built, redacted and serialized on the export thread. Before the request leaves, the SDK now typically adds less than 1 ms, also for a 1 MB prompt with redaction on (it was over 100 ms).
