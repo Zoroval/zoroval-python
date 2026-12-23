@@ -69,14 +69,14 @@ with zoroval.trace("nightly-report"):
 
 | Call | What it does |
 |---|---|
-| `zoroval.init()` | Starts tracing. Safe to call twice. |
+| `zoroval.init(*, hash_user_id=False, user_id_salt=None, ...)` | Starts tracing. Safe to call twice. |
 | `zoroval.conversation(id, *, user_id=None)` | Every turn inside joins one trace. |
 | `zoroval.turn(input=None)` | One user turn. |
 | `zoroval.trace(name=None)` | One run of an agent or job. |
 | `@zoroval.step`, `@zoroval.tool` | A custom step or tool run. |
 | `zoroval.flush()` | Sends what is queued. Call it at the end of serverless handlers, and `zoroval.flush(60)` at the end of batch jobs. |
 
-Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`.
+Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`, `ZOROVAL_HASH_USER_ID`, `ZOROVAL_USER_ID_SALT`.
 
 ## Performance and reliability
 
@@ -118,7 +118,9 @@ Pattern-based redaction does not detect names, street addresses, health records,
 
 **Custom redaction:** Pass `zoroval.init(redact=fn)` to scrub prompts, outputs, and tool calls with your own function, or `zoroval.init(redact=["basic", fn])` to run built-in redaction first. If `fn` raises or returns `None`, that field is dropped rather than sent raw.
 
-- Redaction also applies to metadata, error messages, stop sequences, and standard prompt/output attributes on third-party LLM spans. User IDs, conversation IDs, tags, and span names are sent as provided.
+- Redaction also applies to metadata, error messages, stop sequences, and standard prompt/output attributes on third-party LLM spans. Conversation IDs, tags, and span names are sent as provided.
+- **User ID hashing** is off by default: user IDs are sent as provided unless you opt in with `zoroval.init(hash_user_id=True)` or `ZOROVAL_HASH_USER_ID=true` (accepts `1`, `true`, `yes`, `on`, case-insensitive). When enabled, user IDs are hashed locally with HMAC-SHA256 to a deterministic `u_<16 hex>` identifier before leaving your process. Already-hashed `u_<16 hex>` values pass through unchanged. Configure a custom stable salt with `user_id_salt` or `ZOROVAL_USER_ID_SALT`; otherwise the default salt `"zoroval:user_id:v1"` is used. The salt is never derived from `ZOROVAL_INGEST_KEY`.
+- When no explicit `user_id` is set on the active conversation, turn, trace, or parent span, the OpenAI wrapper falls back to request `user` or `safety_identifier` and the Anthropic wrapper falls back to `metadata.user_id` (passing them through the same hashing helper). An explicit `user_id` always takes precedence.
 - GenAI log events are disabled while redaction is enabled.
 - Built-in redaction runs in-process on the background thread (zero overhead when disabled); custom `redact` functions run on the calling thread. See [Performance and reliability](#performance-and-reliability).
 - Only LLM spans are exported. Your app's HTTP, database, and other spans stay in your existing observability stack.

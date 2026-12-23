@@ -22,6 +22,7 @@ from opentelemetry import trace as otel_trace
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
 from . import _json, _state
+from ._config import format_user_id
 from ._util import COUNTERS, internal_error, log_once
 
 MAX_CONVERSATION_ID = 256
@@ -72,6 +73,39 @@ def current_conversation() -> Optional[_ConversationScope]:
 
 def current_root() -> Optional["Observation"]:
     return _root.get()
+
+
+def normalize_user_id(value: Any) -> Optional[str]:
+    """Normalize (and hash when enabled in config) a user id."""
+    state = _state.get()
+    if state is None:
+        return format_user_id(value, hash_user_id=False)
+    return format_user_id(value, hash_user_id=state.cfg.hash_user_id, salt=state.cfg.user_id_salt)
+
+
+def current_user_id() -> Optional[str]:
+    """The active explicit user id from the current turn/trace, conversation, or parent span."""
+    root = _root.get()
+    if root is not None:
+        if root._user_id:
+            return root._user_id
+        root_attrs = getattr(root.span, "attributes", None) or {}
+        for key in (USER_ID, "user.id"):
+            value = root_attrs.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    scope = _conversation.get()
+    if scope is not None:
+        uid = normalize_user_id(scope.user_id)
+        if uid is not None:
+            return uid
+    parent = otel_trace.get_current_span()
+    parent_attrs = getattr(parent, "attributes", None) or {}
+    for key in (USER_ID, "user.id"):
+        value = parent_attrs.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def normalize_conversation_id(value: Any) -> Optional[str]:
@@ -203,13 +237,13 @@ def conversation_attributes() -> dict[str, Any]:
     return {}
 
 
-def root_attributes(user_id: Optional[str], tags: Optional[Sequence[str]]) -> dict[str, Any]:
+def root_attributes(user_id: Optional[Any], tags: Optional[Sequence[str]]) -> dict[str, Any]:
     attrs: dict[str, Any] = {}
     scope = _conversation.get()
-    user = user_id or (scope.user_id if scope else None)
+    user = normalize_user_id(user_id) or (normalize_user_id(scope.user_id) if scope else None)
     if user:
-        attrs[USER_ID] = str(user)
-        attrs["user.id"] = str(user)
+        attrs[USER_ID] = user
+        attrs["user.id"] = user
     all_tags = clean_tags(list(scope.tags if scope else []) + list(tags or []))
     if all_tags:
         attrs[TAGS] = all_tags
@@ -334,6 +368,7 @@ class Observation:
         self.is_root = is_root
         self._response_chain = False
         self._inherited = False
+        self._user_id: Optional[str] = None
         self._metadata: dict[str, Any] = {}
 
     @property
@@ -368,9 +403,11 @@ class Observation:
 
     def set_user(self, user_id: Any) -> None:
         try:
-            if user_id is not None:
-                self.span.set_attribute(USER_ID, str(user_id))
-                self.span.set_attribute("user.id", str(user_id))
+            uid = normalize_user_id(user_id)
+            if uid is not None:
+                self._user_id = uid
+                self.span.set_attribute(USER_ID, uid)
+                self.span.set_attribute("user.id", uid)
         except Exception as error:  # noqa: BLE001
             internal_error("set_user", error)
 
@@ -477,6 +514,7 @@ class _SpanScope:
         self._obs = obs
         if is_root:
             self._root_token = _root.set(obs)
+            obs._user_id = attrs.get(USER_ID)
             obs._inherited = scope is None and GEN_AI_CONVERSATION_ID in attrs
         if self.metadata:
             obs.set_metadata(self.metadata)
@@ -632,7 +670,7 @@ class conversation:  # noqa: N801 - reads as a function at the call site
         self._id = normalize_conversation_id(conversation_id)
         if self._id is None:
             log_once("conversation-empty", "zoroval: conversation() got an empty id; turns stay ungrouped.")
-        self._scope = _ConversationScope(self._id, None if user_id is None else str(user_id), tags, metadata) \
+        self._scope = _ConversationScope(self._id, normalize_user_id(user_id), tags, metadata) \
             if self._id else None
         self._token: Any = None
 
@@ -717,7 +755,7 @@ def set_user(user_id: Any) -> None:
     if isinstance(target, Observation):
         target.set_user(user_id)
     elif isinstance(target, _ConversationScope):
-        target.user_id = None if user_id is None else str(user_id)
+        target.user_id = normalize_user_id(user_id)
 
 
 def set_tags(*tags: Any) -> None:

@@ -24,6 +24,8 @@ MAX_BYTES = 1_000_000
 
 CHAT_ID_NAMES = ("conversation_id", "session_id", "chat_id", "thread_id", "conversationId", "sessionId", "chatId",
                  "threadId", "dialog_id", "room_id")
+USER_ID_NAMES = ("user_id", "userId", "account_id", "accountId", "customer_id", "customerId", "visitor_id",
+                 "visitorId", "anonymous_id", "anonymousId")
 LLM_CALLS = {
     "chat.completions.create": "openai", "chat.completions.parse": "openai", "chat.completions.stream": "openai",
     "responses.create": "openai", "responses.parse": "openai", "responses.stream": "openai",
@@ -138,6 +140,7 @@ class _PyScan(ast.NodeVisitor):
         self.calls: list[tuple[int, str]] = []
         self.signals: list[tuple[int, str]] = []
         self.chat_ids: list[tuple[int, str]] = []
+        self.user_ids: list[tuple[int, str]] = []
         self.has_main = False
 
     def visit_Import(self, node: ast.Import) -> None:
@@ -188,6 +191,8 @@ class _PyScan(ast.NodeVisitor):
         for kw in node.keywords:
             if kw.arg in CHAT_ID_NAMES:
                 self.chat_ids.append((node.lineno, kw.arg))
+            elif kw.arg in USER_ID_NAMES:
+                self.user_ids.append((node.lineno, kw.arg))
         self.generic_visit(node)
 
     def _function(self, node: Any) -> None:
@@ -206,6 +211,8 @@ class _PyScan(ast.NodeVisitor):
         for arg in args:
             if arg in CHAT_ID_NAMES:
                 self.chat_ids.append((node.lineno, arg))
+            elif arg in USER_ID_NAMES:
+                self.user_ids.append((node.lineno, arg))
         self.generic_visit(node)
 
     visit_FunctionDef = _function
@@ -214,12 +221,16 @@ class _PyScan(ast.NodeVisitor):
     def visit_Attribute(self, node: ast.Attribute) -> None:
         if node.attr in CHAT_ID_NAMES:
             self.chat_ids.append((node.lineno, node.attr))
+        elif node.attr in USER_ID_NAMES:
+            self.user_ids.append((node.lineno, node.attr))
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript) -> None:
         key = node.slice
         if isinstance(key, ast.Constant) and key.value in CHAT_ID_NAMES:
             self.chat_ids.append((node.lineno, str(key.value)))
+        elif isinstance(key, ast.Constant) and key.value in USER_ID_NAMES:
+            self.user_ids.append((node.lineno, str(key.value)))
         self.generic_visit(node)
 
     def visit_If(self, node: ast.If) -> None:
@@ -235,7 +246,7 @@ def scan(root: Path) -> dict[str, Any]:
     root = root.resolve()
     report: dict[str, Any] = {
         "root": str(root), "services": [], "packages": {}, "imports": {}, "llm_calls": [], "tracing": {},
-        "entry_points": [], "chat_id_candidates": [], "servers": {}, "serverless": [], "env": {},
+        "entry_points": [], "chat_id_candidates": [], "user_id_candidates": [], "servers": {}, "serverless": [], "env": {},
         "deploy_files": [], "ci_files": [], "collector_configs": [], "secrets_managers": [], "typescript": {},
         "cases": [], "explain_only": [], "notes": [], "plan": [],
     }
@@ -339,6 +350,11 @@ def scan(root: Path) -> dict[str, Any]:
             if (line, name) not in seen:
                 seen.add((line, name))
                 report["chat_id_candidates"].append({"file": rel, "line": line, "name": name})
+        seen_users = set()
+        for line, name in visitor.user_ids:
+            if (line, name) not in seen_users:
+                seen_users.add((line, name))
+                report["user_id_candidates"].append({"file": rel, "line": line, "name": name})
         texts_for_hints.append(source if "gunicorn" in source or "uvicorn" in source else "")
     report["imports"] = {k: sorted(set(v)) for k, v in sorted(imports.items())}
 
@@ -562,8 +578,13 @@ def _plan(report: dict[str, Any]) -> list[str]:
                     f"dependencies, and right after `zoroval.init()` add `{import_line}` and `{call}`.")
     if report["chat_id_candidates"] and 2 not in cases:
         first = report["chat_id_candidates"][0]
-        plan.append(f"Wrap each chat turn in `with zoroval.conversation({first['name']}):` "
-                    f"(candidate at {first['file']}:{first['line']}).")
+        if report["user_id_candidates"]:
+            user_first = report["user_id_candidates"][0]
+            plan.append(f"Wrap each chat turn in `with zoroval.conversation({first['name']}, user_id={user_first['name']}):` "
+                        f"(chat id at {first['file']}:{first['line']}, user id at {user_first['file']}:{user_first['line']}).")
+        else:
+            plan.append(f"Wrap each chat turn in `with zoroval.conversation({first['name']}):` "
+                        f"(candidate at {first['file']}:{first['line']}).")
     if 7 in cases:
         if report["serverless"]:
             plan.append("Call `zoroval.flush()` at the end of each serverless handler.")
@@ -601,6 +622,8 @@ def main(args: Any) -> int:
         print(f"LLM call: {call['file']}:{call['line']} {call['provider']} {call['api']}")
     for cand in report["chat_id_candidates"][:10]:
         print(f"Conversation id candidate: {cand['file']}:{cand['line']} {cand['name']}")
+    for cand in report["user_id_candidates"][:10]:
+        print(f"User id candidate: {cand['file']}:{cand['line']} {cand['name']}")
     for note in report["notes"]:
         print(f"Note: {note}")
     print("Plan:")
