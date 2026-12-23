@@ -65,18 +65,32 @@ with zoroval.trace("nightly-report"):
     plan("summarize yesterday")
 ```
 
+Internal background helpers (title generators, intent routers returning control JSON, topic or memory workers) use `zoroval.ignore()`, which works as a sync/async context manager or decorator and overrides any active `conversation()` or `turn()`:
+
+```python
+with zoroval.ignore():
+    title = client.chat.completions.create(model="gpt-5-mini", messages=title_messages)
+
+@zoroval.ignore
+async def extract_topics(text: str):
+    return await async_client.chat.completions.create(model="gpt-5-mini", messages=...)
+```
+
+OpenTelemetry's `suppress_instrumentation()` is also honored automatically. If you want ungrouped model calls dropped by default instead of exported, opt in with `zoroval.init(capture_ungrouped=False)` (or `ZOROVAL_CAPTURE_UNGROUPED=false`). Calls inside `conversation()`, `trace()`, any active parent span, with an inherited `gen_ai.conversation.id`/`session.id`, or chained with `previous_response_id` are still captured; skipped calls are counted in `zoroval.status()["skipped_ungrouped"]`.
+
 ## API
 
 | Call | What it does |
 |---|---|
-| `zoroval.init(*, hash_user_id=False, user_id_salt=None, ...)` | Starts tracing. Safe to call twice. |
+| `zoroval.init(*, hash_user_id=False, user_id_salt=None, capture_ungrouped=True, ...)` | Starts tracing. Safe to call twice. |
 | `zoroval.conversation(id, *, user_id=None)` | Every turn inside joins one trace. |
 | `zoroval.turn(input=None)` | One user turn. |
 | `zoroval.trace(name=None)` | One run of an agent or job. |
 | `@zoroval.step`, `@zoroval.tool` | A custom step or tool run. |
+| `zoroval.ignore()` / `@zoroval.ignore` | Suppresses tracing for a block or function (sync or async), even inside `conversation()`. |
 | `zoroval.flush()` | Sends what is queued. Call it at the end of serverless handlers, and `zoroval.flush(60)` at the end of batch jobs. |
 
-Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`, `ZOROVAL_HASH_USER_ID`, `ZOROVAL_USER_ID_SALT`.
+Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`, `ZOROVAL_CAPTURE_UNGROUPED`, `ZOROVAL_HASH_USER_ID`, `ZOROVAL_USER_ID_SALT`.
 
 ## Performance and reliability
 

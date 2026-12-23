@@ -20,7 +20,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from opentelemetry import trace as otel_trace
 
-from . import _config, _state
+from . import _config, _context, _state
 from ._processor import ZorovalSpanProcessor
 from ._transport import Transport
 from ._util import COUNTERS, internal_error, log_once, logger
@@ -190,6 +190,8 @@ def _attach_logs(cfg: _config.Config, transport: Transport) -> Any:
     class _GenAIOnly(BatchLogRecordProcessor):  # type: ignore[misc]
         def on_emit(self, log_data: Any) -> None:
             try:
+                if _context.is_ignored():
+                    return
                 record = getattr(log_data, "log_record", log_data)
                 name = getattr(record, "event_name", None) or (getattr(record, "attributes", None) or {}).get(
                     "event.name") or ""
@@ -208,7 +210,7 @@ def _attach_logs(cfg: _config.Config, transport: Transport) -> Any:
 def init(api_key: Optional[str] = None, *, ingest_url: Optional[str] = None, service_name: Optional[str] = None,
          environment: Optional[str] = None, release: Optional[str] = None,
          redact: Any = None, hash_user_id: Optional[bool] = None, user_id_salt: Optional[str] = None,
-         sample_rate: Optional[float] = None,
+         sample_rate: Optional[float] = None, capture_ungrouped: Optional[bool] = None,
          instrument: Any = True, tracer_provider: Any = None, enabled: Optional[bool] = None,
          **options: Any) -> bool:
     """Start Zoroval tracing. Safe to call more than once; never raises.
@@ -221,12 +223,14 @@ def init(api_key: Optional[str] = None, *, ingest_url: Optional[str] = None, ser
     user_id_salt: optional stable salt for hash_user_id (env: ZOROVAL_USER_ID_SALT). Defaults to
     "zoroval:user_id:v1" and is never derived from ZOROVAL_INGEST_KEY.
     sample_rate: head sampling, 0.0 to 1.0, kept whole per conversation (or per trace).
+    capture_ungrouped: True by default (env: ZOROVAL_CAPTURE_UNGROUPED). When False, generation calls
+    with no conversation(), parent span, inherited conversation/session id, or previous_response_id are skipped.
     Returns True when tracing is active.
     """
     try:
         return _init(api_key=api_key, ingest_url=ingest_url, service_name=service_name, environment=environment,
                      release=release, redact=redact, hash_user_id=hash_user_id, user_id_salt=user_id_salt,
-                     sample_rate=sample_rate,
+                     sample_rate=sample_rate, capture_ungrouped=capture_ungrouped,
                      instrument=instrument, tracer_provider=tracer_provider, enabled=enabled, **options)
     except TypeError:
         raise  # a wrong argument name is a coding error the developer must see
@@ -411,6 +415,7 @@ def status() -> dict[str, Any]:
         out["export_state"] = state.transport.export_state()
         out["export_resumes_in_s"] = round(state.transport.hold_remaining(), 1)
         out["sample_rate"] = state.cfg.sample_rate
+        out["capture_ungrouped"] = state.cfg.capture_ungrouped
         out["redact"] = state.cfg.redact_mode
         out["hash_user_id"] = state.cfg.hash_user_id
     return out

@@ -51,6 +51,7 @@ class Counters:
         "unserializable_fields",  # a captured value could not be turned into JSON; not sent
         "truncated_fields",     # content fields cut by size caps
         "ungrouped_turns",      # turn() roots with no conversation id
+        "skipped_ungrouped",    # generation calls skipped because capture_ungrouped is False
         "logs_exported",
         "logs_failed",
     )

@@ -444,13 +444,14 @@ def _responses_start(resource: Any, kwargs: dict) -> Generation:
     previous = get(kwargs, "previous_response_id")
     if previous:
         attrs["gen_ai.openai.previous_response_id"] = str(previous)
-        _context.note_previous_response()
     conv = get(kwargs, "conversation")
     conv_id = conv if isinstance(conv, str) else get(conv, "id")
     if conv_id and _context.current_conversation_id() is None:
         attrs["gen_ai.conversation.id"] = str(conv_id)  # OpenAI Conversations API id: an inherited id
     gen = Generation(provider=_provider_name(resource), model=get(kwargs, "model"), request_attributes=attrs)
     if gen.active:
+        if previous:
+            _context.note_previous_response()
         instructions = get(kwargs, "instructions")
         if instructions:
             gen.content("gen_ai.system_instructions", [text_part(instructions)])
@@ -534,7 +535,7 @@ class _ResponsesStreamState:
 def _wrap_sync(original: Any, start: Any, finish: Any, state_cls: Any, owner: type, method: str) -> Any:
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if wrapped_over(owner, method, wrapper) or _client_request_wrapped(self):
+        if wrapped_over(owner, method, wrapper) or _client_request_wrapped(self) or _context.is_ignored():
             return original(self, *args, **kwargs)
         begun = time.perf_counter_ns()
         gen = safe("openai.start", start, self, kwargs)
@@ -573,7 +574,7 @@ def _wrap_sync(original: Any, start: Any, finish: Any, state_cls: Any, owner: ty
 def _wrap_async(original: Any, start: Any, finish: Any, state_cls: Any, owner: type, method: str) -> Any:
     @functools.wraps(original)
     async def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if wrapped_over(owner, method, wrapper) or _client_request_wrapped(self):
+        if wrapped_over(owner, method, wrapper) or _client_request_wrapped(self) or _context.is_ignored():
             return await original(self, *args, **kwargs)
         begun = time.perf_counter_ns()
         gen = safe("openai.start", start, self, kwargs)

@@ -64,11 +64,14 @@ def _test_spans(service: str) -> tuple[list[Any], str]:
     for index in range(2):
         attrs = {"zoroval.observation.type": "turn", "zoroval.conversation.id": conversation,
                  "gen_ai.conversation.id": conversation, "zoroval.test": True, "zoroval.grouping": "explicit",
-                 "zoroval.input": json.dumps(f"zoroval doctor test turn {index + 1}")}
+                 "zoroval.input": json.dumps(f"zoroval doctor test turn {index + 1}"),
+                 "zoroval.output": json.dumps(
+                     "Your Zoroval Python setup is connected. This test trace clears once live conversations arrive."
+                 )}
         with tracer.start_as_current_span("zoroval doctor turn", attributes=attrs):
             with tracer.start_as_current_span("zoroval doctor step", attributes={
                     "zoroval.observation.type": "step", "zoroval.conversation.id": conversation,
-                    "gen_ai.conversation.id": conversation}):
+                    "gen_ai.conversation.id": conversation, "zoroval.test": True}):
                 pass
     provider.shutdown()
     return collected, conversation
