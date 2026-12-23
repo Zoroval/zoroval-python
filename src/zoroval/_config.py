@@ -99,6 +99,7 @@ class Config:
     legacy_capture_content: Optional[bool] = None
     sample_rate: float = 1.0
     enabled: bool = True
+    capture_ungrouped: bool = True
     hash_user_id: bool = False
     user_id_salt: Optional[str] = None
     # Transport and queue. Defaults follow the PoC traps (REPORT.md sections 4.3 to 4.5).
@@ -149,6 +150,7 @@ def resolve(**kwargs: Any) -> Config:
     cfg.sample_rate = float(given.pop("sample_rate", _env_float("ZOROVAL_SAMPLE_RATE", 1.0)))
     cfg.sample_rate = min(1.0, max(0.0, cfg.sample_rate))
     cfg.enabled = given.pop("enabled", _env_bool("ZOROVAL_ENABLED", True))
+    cfg.capture_ungrouped = bool(given.pop("capture_ungrouped", _env_bool("ZOROVAL_CAPTURE_UNGROUPED", True)))
     cfg.hash_user_id = bool(given.pop("hash_user_id", _env_bool_truthy("ZOROVAL_HASH_USER_ID", False)))
     raw_salt = given.pop("user_id_salt", None)
     if raw_salt is None:

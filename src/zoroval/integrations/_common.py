@@ -22,7 +22,7 @@ from opentelemetry.trace import SpanKind
 from .. import _context, _json, _state
 from .._deferred import NOT_GIVEN_NAMES
 from .._json import apply_redact
-from .._util import internal_error
+from .._util import COUNTERS, internal_error, log_once
 from .._version import SCOPE_NAME
 
 MARK = "__zoroval_wrapped__"
@@ -178,6 +178,22 @@ def _tool_calls_field(tool_calls: Any, cfg: Any) -> _json.Captured:
     return _json.Captured(text, redacted, cut)
 
 
+def _is_grouped(request_attributes: Optional[dict] = None) -> bool:
+    """True when this generation has a conversation, parent span, inherited id, or previous_response_id."""
+    if _context.current_conversation() is not None:
+        return True
+    parent = otel_trace.get_current_span()
+    if parent is not None and parent.get_span_context().is_valid:
+        return True
+    if _context.conversation_attributes():
+        return True
+    attrs = request_attributes or {}
+    if attrs.get("gen_ai.openai.previous_response_id"):
+        return True
+    from .._processor import inherited_conversation
+    return inherited_conversation(attrs) is not None
+
+
 class Generation:
     """One LLM call as a GenAI semconv CLIENT span."""
 
@@ -192,7 +208,16 @@ class Generation:
         self.first_chunk: Optional[float] = None
         self.done = False
         state = _state.get()
-        if state is None or foreign_llm_span_active():
+        if state is None or _context.is_ignored() or foreign_llm_span_active():
+            return
+        if not state.cfg.capture_ungrouped and not _is_grouped(request_attributes):
+            COUNTERS.add("skipped_ungrouped")
+            log_once(
+                "skipped-ungrouped",
+                "zoroval: skipped an ungrouped LLM call because capture_ungrouped is False. "
+                "Wrap chat handlers in zoroval.conversation(chat_id), non-chat jobs in zoroval.trace(name), "
+                "or internal helpers in zoroval.ignore().",
+            )
             return
         model_name = str(model) if given(model) else ""
         attrs: dict[str, Any] = {

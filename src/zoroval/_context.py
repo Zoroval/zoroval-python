@@ -60,6 +60,20 @@ _conversation: contextvars.ContextVar[Optional[_ConversationScope]] = \
     contextvars.ContextVar("zoroval_conversation", default=None)
 _root: contextvars.ContextVar[Optional["Observation"]] = contextvars.ContextVar("zoroval_root", default=None)
 _test: contextvars.ContextVar[bool] = contextvars.ContextVar("zoroval_test", default=False)
+_ignore: contextvars.ContextVar[bool] = contextvars.ContextVar("zoroval_ignore", default=False)
+_OTEL_SUPPRESS_KEY: Optional[str] = getattr(otel_context, "_SUPPRESS_INSTRUMENTATION_KEY", None)
+
+
+def is_ignored(ctx: Any = None) -> bool:
+    """True when tracing is suppressed via zoroval.ignore() or OpenTelemetry suppress_instrumentation."""
+    if _ignore.get():
+        return True
+    if _OTEL_SUPPRESS_KEY is not None:
+        if bool(otel_context.get_value(_OTEL_SUPPRESS_KEY, ctx)):
+            return True
+        if ctx is not None and bool(otel_context.get_value(_OTEL_SUPPRESS_KEY)):
+            return True
+    return False
 
 
 def current_conversation_id() -> Optional[str]:
@@ -489,7 +503,7 @@ class _SpanScope:
 
     def _start_inner(self) -> Observation:
         state = _state.get()
-        if state is None:
+        if state is None or is_ignored():
             self._obs = _NoopObservation()
             return self._obs
         scope = _conversation.get()
@@ -781,6 +795,72 @@ def set_metadata(metadata: Optional[dict] = None, **values: Any) -> None:
 def current_observation() -> Observation:
     """The innermost turn or trace handle, or a no-op handle."""
     return _root.get() or _NoopObservation()
+
+
+class _IgnoreScope:
+    """Suppress Zoroval tracing inside a block or decorated function (sync or async)."""
+
+    def __init__(self) -> None:
+        self._token: Any = None
+
+    def __enter__(self) -> None:
+        self._token = _ignore.set(True)
+        return None
+
+    def __exit__(self, *exc: Any) -> bool:
+        if self._token is not None:
+            try:
+                _ignore.reset(self._token)
+            except ValueError:
+                _ignore.set(False)
+            self._token = None
+        return False
+
+    async def __aenter__(self) -> None:
+        return self.__enter__()
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        return self.__exit__(*exc)
+
+    def __call__(self, func: Callable[..., Any]) -> Callable[..., Any]:
+        return _decorate_ignore(func)
+
+
+def _decorate_ignore(func: Callable[..., Any]) -> Callable[..., Any]:
+    if inspect.iscoroutinefunction(func):
+        @functools.wraps(func)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            token = _ignore.set(True)
+            try:
+                return await func(*args, **kwargs)
+            finally:
+                try:
+                    _ignore.reset(token)
+                except ValueError:
+                    _ignore.set(False)
+        return async_wrapper
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        token = _ignore.set(True)
+        try:
+            return func(*args, **kwargs)
+        finally:
+            try:
+                _ignore.reset(token)
+            except ValueError:
+                _ignore.set(False)
+    return wrapper
+
+
+def ignore(func: Optional[Callable[..., Any]] = None) -> Any:
+    """Suppress Zoroval tracing for a block or function (sync or async).
+
+    Takes precedence over any active conversation(), turn(), or trace().
+    """
+    if callable(func):
+        return _decorate_ignore(func)
+    return _IgnoreScope()
 
 
 class test_mode:  # noqa: N801
