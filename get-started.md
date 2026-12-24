@@ -1,6 +1,6 @@
 # Set up Zoroval (for coding agents)
 
-You are helping a developer send their LLM app's traces to Zoroval. Follow these steps. The full procedure, with one section per starting point, is the setup skill: https://github.com/Zoroval/zoroval-python/blob/main/skills/setup/SKILL.md.
+You are helping a developer send their LLM app's traces to Zoroval. Follow these steps. Canonical copy: https://zoroval.com/get-started.md. The full procedure, with one section per starting point, is the setup skill: https://github.com/Zoroval/zoroval-python/blob/main/skills/setup/SKILL.md.
 
 ## Rules
 
@@ -10,17 +10,18 @@ You are helping a developer send their LLM app's traces to Zoroval. Follow these
 - Get authorization before changing deploy files, CI, hosting settings, secrets managers or Collector config.
 - Do not commit. Keep a list of changed files for rollback.
 - If the prompt gave a `ZOROVAL_SETUP` value, keep it set for every `zoroval` command you run (`npx zoroval` and `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest` too).
-- Do not turn on redaction yourself. Ask the developer about it only if the code handles payments, health data or government IDs (Aadhaar, PAN, passport). The built-in is `zoroval.init(redact="basic")` in Python, `zoroval.init({ redact: "basic" })` in TypeScript and `zoroval.Init(zoroval.WithBasicRedaction())` in Go; add it only after their yes.
-- If a stable user or anonymous visitor ID (`user_id`, `account_id`, `visitor_id`, etc.) is already clearly available in the handler, pass it with `conversation()` using the default settings (raw as provided). Do not ask extra questions about `user_id` or hashing during setup; just show it in the diff. Opt-in local hashing is documented in the SDK README.
+- Keep changes strictly limited to Zoroval instrumentation. Do not touch database migrations, unrelated files, or existing tests unless the developer asks. Show a short plan and minimal diff before editing.
+- Start with SDK defaults (redaction off; pass a stable user or anonymous visitor ID such as `user_id`, `account_id`, or `visitor_id` raw with `conversation()` when already clearly available in the handler). Do not pause setup to ask about optional redaction or user-ID hashing; mention in your final summary that optional built-in redaction and local user-ID hashing are available in the SDK README if needed.
 
 ## Which SDK
 
 Use the SDK for the language of the code that calls the model. Do not choose by the other files in the repo: a Python app behind a Cloudflare Worker that only forwards requests is a Python service.
 
 - Python code calls OpenAI or Anthropic: follow **Steps (Python)**.
-- TypeScript or JavaScript code calls OpenAI (the `openai` package or `fetch`): follow **Steps (TypeScript)**. The npm package wraps OpenAI.
+- TypeScript or JavaScript code calls OpenAI (the `openai` package or `fetch`) or Anthropic (`@anthropic-ai/sdk`): follow **Steps (TypeScript)**.
 - Go code calls OpenAI (`openai-go` or `go-openai`), Anthropic (`anthropic-sdk-go`), Gemini (`google.golang.org/genai`) or compatible `net/http` endpoints: follow **Steps (Go)**. Module: `github.com/zoroval/zoroval-go` (repo: https://github.com/Zoroval/zoroval-go).
-- The Vercel AI SDK (`ai`), or TypeScript or JavaScript code that calls another provider (for example Anthropic): use case 6 of the setup skill, the OpenTelemetry route. It needs no SDK.
+- The Vercel AI SDK (`ai`), or TypeScript or JavaScript code calling another provider (for example Gemini): use case 6 of the setup skill, the OpenTelemetry route. It needs no SDK.
+- Apps that route across multiple supported providers in one repo, or call OpenAI-compatible endpoints (such as MiniMax, GLM, DeepSeek, or OpenRouter), are supported: attach Zoroval once to each model client or HTTP transport (`zoroval.Transport(base)` in Go for OpenAI, Anthropic, Gemini, or compatible `net/http`; `zoroval.wrapOpenAI`, `zoroval.wrapAnthropic`, or `zoroval.wrapFetch(fetch, { baseURLs: [...] })` for OpenAI-compatible `fetch` in TypeScript; or standard OpenAI/Anthropic client `base_url` in Python).
 - Multiple languages: set up each service with its own SDK, one after the other. Do not install Python for a TypeScript or Go service, or Node packages for a Python or Go one.
 
 ## Steps (Python)
@@ -62,7 +63,7 @@ Use `github.com/zoroval/zoroval-go` (Go 1.22+, standard library only; repo: http
    - Connect the model client:
      - `openai-go` or `anthropic-sdk-go`: pass `option.WithMiddleware(zoroval.Middleware())` to `NewClient`.
      - `go-openai`: set `cfg.HTTPClient = &http.Client{Transport: zoroval.Transport(nil)}` on `openai.DefaultConfig` and make the client with `openai.NewClientWithConfig(cfg)`.
-     - `google.golang.org/genai` (Gemini API): set `HTTPClient: &http.Client{Transport: zoroval.Transport(nil)}` in `genai.ClientConfig`. On Vertex AI, also call `config.UseDefaultCredentials()` before `genai.NewClient(ctx, config)`, because Google sign-in is not automatic with a custom HTTP client.
+     - `google.golang.org/genai` (Gemini API): set `HTTPClient: &http.Client{Transport: zoroval.Transport(nil)}` in `genai.ClientConfig`. On Vertex AI, also call `config.UseDefaultCredentials()` before `genai.NewClient(ctx, config)`, because a custom `HTTPClient` disables automatic ADC lookup.
      - Plain `net/http` calls: use `&http.Client{Transport: zoroval.Transport(nil)}`, or wrap an existing transport with `zoroval.Transport(base)`.
    - For chat apps: attach the conversation and turn to `ctx`, pass that `ctx` to the model call, and end the turn: `ctx = zoroval.Conversation(ctx, chatID, zoroval.User(userID))` (omit `zoroval.User(userID)` if no stable user or anonymous visitor ID exists), `ctx, turn := zoroval.StartTurn(ctx, text)`, `defer turn.End()`, then `turn.SetOutput(answer)` (or `turn.SetError(err)` on failure). For non-chat runs, use `zoroval.StartTrace(ctx, name)`, `zoroval.StartStep(ctx, name)` and `zoroval.StartTool(ctx, name, arguments)`.
    - Stop cleanly: Go does not run `defer` when a process is stopped by a signal. Catch `os.Interrupt` and `syscall.SIGTERM` with `signal.NotifyContext`, call `server.Shutdown(wait)`, and then call `zoroval.Shutdown(wait)` with a fresh timeout context (it waits at most 5 seconds). In serverless handlers, call `zoroval.Flush(ctx)` before returning.
@@ -71,6 +72,8 @@ Use `github.com/zoroval/zoroval-go` (Go 1.22+, standard library only; repo: http
 7. Report the changed files, what doctor proved, and the rollback: restore the files and run `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest logout`.
 
 ## Production
+
+Zoroval focuses on production traffic so Review surfaces real user failures rather than development noise. If you want to test staging separately, create a separate Zoroval project for staging.
 
 Use these steps for an authorized deployment to the same Zoroval project and ingest endpoint.
 

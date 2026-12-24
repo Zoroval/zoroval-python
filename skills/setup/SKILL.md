@@ -14,11 +14,11 @@ Use the SDK for the language of the code that calls the model, not for the repo'
 | The model is called from | SDK | Commands |
 |---|---|---|
 | Python (OpenAI, Anthropic) | `pip install zoroval` | `zoroval detect\|login\|doctor\|logout` |
-| TypeScript or JavaScript (OpenAI through the `openai` package or `fetch`) | `npm install zoroval` | `npx zoroval detect\|login\|doctor\|logout` |
-| Go (`openai-go`, `anthropic-sdk-go`, `go-openai`, `google.golang.org/genai`, `net/http`) | `go get github.com/zoroval/zoroval-go` | `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest detect\|login\|doctor\|logout` (follow **Steps (Go)** in `get-started.md`) |
-| The Vercel AI SDK (`ai`), or TypeScript or JavaScript calling another provider | no SDK, OpenTelemetry (case 6) | `npx zoroval login\|doctor` |
+| TypeScript or JavaScript (OpenAI through `openai` or `fetch`, or Anthropic through `@anthropic-ai/sdk`) | `npm install zoroval` | `npx zoroval detect\|login\|doctor\|logout` |
+| Go (`openai-go`, `anthropic-sdk-go`, `go-openai`, `google.golang.org/genai`, `net/http`) | `go get github.com/zoroval/zoroval-go` | `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest detect\|login\|doctor\|logout` (follow **Steps (Go)** in [get-started.md](https://zoroval.com/get-started.md)) |
+| The Vercel AI SDK (`ai`), or TypeScript or JavaScript calling another provider (for example Gemini) | no SDK, OpenTelemetry (case 6) | `npx zoroval login\|doctor` |
 
-The CLIs print the same report and take the same commands. Flags match except the env file option: Python uses `--env-file`, TypeScript uses `--file` (Node intercepts `--env-file`), and Go accepts both `--env-file` and `--file`. Below, `zoroval <command>` means the one for the service you are working on, so a TypeScript service runs `npx zoroval <command>` and a Go service runs `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest <command>` (following **Steps (Go)** in `get-started.md`). Never ask a TypeScript or Go service to install Python, or a Python or Go service to install Node packages. For several services, or multiple languages, set up each service with its own SDK (case 8).
+The CLIs print the same report and take the same commands. Flags match except the env file option: Python uses `--env-file`, TypeScript uses `--file` (Node intercepts `--env-file`), and Go accepts both `--env-file` and `--file`. Below, `zoroval <command>` means the one for the service you are working on, so a TypeScript service runs `npx zoroval <command>` and a Go service runs `go run github.com/zoroval/zoroval-go/cmd/zoroval@latest <command>` (following **Steps (Go)** in [get-started.md](https://zoroval.com/get-started.md)). Never ask a TypeScript or Go service to install Python, or a Python or Go service to install Node packages. For several services, or multiple languages, set up each service with its own SDK (case 8).
 
 ## Rules (never break these)
 
@@ -30,8 +30,8 @@ The CLIs print the same report and take the same commands. Flags match except th
 6. Never copy another vendor's secret (Langfuse, LangSmith, Phoenix) into Zoroval config, and never send it anywhere.
 7. When you cannot tell (two possible conversation ids, an unknown framework), stop and ask.
 8. If the prompt gave a `ZOROVAL_SETUP` value, keep it set for every `zoroval` command you run.
-9. Do not turn on redaction yourself. Ask the developer about it only if the code handles payments, health data or government IDs (Aadhaar, PAN, passport). Then offer the built-in, `zoroval.init(redact="basic")` in Python, `zoroval.init({ redact: "basic" })` in TypeScript or `zoroval.Init(zoroval.WithBasicRedaction())` in Go, and add it only after their yes.
-10. If a stable user or anonymous visitor ID (`user_id` in Python, `userId` in TypeScript, `zoroval.User(userID)` in Go) is already clearly available in the handler, wire it into `conversation()` using the defaults (raw as provided) and show it in the diff. Do not ask extra questions about `user_id` or hashing during setup; opt-in hashing is documented in the SDK READMEs.
+9. Keep changes strictly limited to Zoroval instrumentation. Do not touch database migrations, unrelated files, or existing tests unless the developer asks. Show a short plan and minimal diff before editing.
+10. Start with SDK defaults (redaction off; pass a stable user or anonymous visitor ID such as `user_id`, `account_id`, or `visitor_id` raw with `conversation()` when already clearly available in the handler). Do not pause setup to ask about optional redaction or user-ID hashing; mention in your final summary that optional built-in redaction and local user-ID hashing are available in the SDK README if needed.
 
 ## Order
 
@@ -87,9 +87,9 @@ export async function handleMessage(chatId: string, userId: string, text: string
 }
 ```
 
-For plain `fetch` calls to OpenAI, use `const tracedFetch = zoroval.wrapFetch();` in place of `fetch`. For an OpenAI-compatible endpoint: `zoroval.wrapFetch(fetch, { baseURLs: ["https://llm.example.com/v1"] })`. Non-chat runs: `zoroval.trace("job-name", fn)`. Custom steps and tools: `zoroval.step(name, fn)` and `zoroval.tool(name, { arguments }, fn)`. Redaction is off by default (rule 9). Built-in: `zoroval.init({ redact: "basic" })`, the same rules as Python. Their own function: `zoroval.init({ redact: fn })`; both: `redact: ["basic", fn]`, built-in first. If `fn` throws or returns null, that field is dropped.
+For Anthropic clients in TypeScript, wrap with `const anthropic = zoroval.wrapAnthropic(new Anthropic())`. For plain `fetch` calls to OpenAI, use `const tracedFetch = zoroval.wrapFetch();` in place of `fetch`. For an OpenAI-compatible endpoint: `zoroval.wrapFetch(fetch, { baseURLs: ["https://llm.example.com/v1"] })`. Non-chat runs: `zoroval.trace("job-name", fn)`. Custom steps and tools: `zoroval.step(name, fn)` and `zoroval.tool(name, { arguments }, fn)`. Redaction is off by default (rule 10). Built-in: `zoroval.init({ redact: "basic" })`, the same rules as Python. Their own function: `zoroval.init({ redact: fn })`; both: `redact: ["basic", fn]`, built-in first. If `fn` throws or returns null, that field is dropped.
 
-Non-chat runs in Python (agents, batch jobs): `with zoroval.trace("job-name"):`. Custom steps and tools: `@zoroval.step` and `@zoroval.tool` (sync or async). Redaction is off by default (rule 9). Built-in: `zoroval.init(redact="basic")` replaces card numbers, emails, phone numbers, Aadhaar, PAN and API keys or tokens with labels such as `[CARD]`. Their own function: `zoroval.init(redact=fn)`; both: `redact=["basic", fn]`, built-in first. If `fn` raises, that field is dropped, never sent raw. Redaction also applies to the standard prompt, output and document fields of other tools' spans (Langfuse, OpenInference, OTel GenAI), and GenAI log events are not sent while it is on.
+Non-chat runs in Python (agents, batch jobs): `with zoroval.trace("job-name"):`. Custom steps and tools: `@zoroval.step` and `@zoroval.tool` (sync or async). Redaction is off by default (rule 10). Built-in: `zoroval.init(redact="basic")` replaces card numbers, emails, phone numbers, Aadhaar, PAN and API keys or tokens with labels such as `[CARD]`. Their own function: `zoroval.init(redact=fn)`; both: `redact=["basic", fn]`, built-in first. If `fn` raises, that field is dropped, never sent raw. Redaction also applies to the standard prompt, output and document fields of other tools' spans (Langfuse, OpenInference, OTel GenAI), and GenAI log events are not sent while it is on.
 
 ## Cases
 
@@ -97,7 +97,7 @@ Non-chat runs in Python (agents, batch jobs): `with zoroval.trace("job-name"):`.
 
 Detect: `openai` or `anthropic` in dependencies, LLM calls in code, no tracing package.
 
-Change (TypeScript): add `zoroval` to `package.json` (`npm install zoroval`); add `init()` at the app start and wrap the client with `wrapOpenAI` (or use `wrapFetch`); wrap the chat handler in `conversation(chatId, { userId }, ...)` and `turn()`; flush as in case 7. The chat id comes from the request, the session or the chat record (`chat_id_candidates`), and pass a stable user or anonymous visitor id as `userId` by default when clearly available (no extra setup questions; omit if absent).
+Change (TypeScript): add `zoroval` to `package.json` (`npm install zoroval`); add `init()` at the app start and wrap the client with `wrapOpenAI` or `wrapAnthropic` (or use `wrapFetch` for OpenAI-compatible `fetch`); wrap the chat handler in `conversation(chatId, { userId }, ...)` and `turn()`; flush as in case 7. The chat id comes from the request, the session or the chat record (`chat_id_candidates`), and pass a stable user or anonymous visitor id as `userId` by default when clearly available (no extra setup questions; omit if absent).
 
 Change (Python): add `zoroval` to the dependency file; add the entry-point snippet to the module that creates the LLM client or the app entry; wrap the chat handler in `conversation(<chat id>, user_id=<user id>)` and `turn()`. The chat id comes from the request, the session or the chat record (`chat_id_candidates`), and pass a stable user or anonymous visitor id as `user_id` by default when clearly available (`user_id_candidates`; no extra setup questions; omit if absent). If the conversation id is unclear, ask.
 
@@ -143,7 +143,7 @@ Do not edit unless the user asks. Explain: Zoroval runs beside LangSmith (case 1
 
 ### 6. Vercel AI SDK or another TypeScript provider
 
-Detect: `package.json` with `ai` or `@vercel/otel`, or TypeScript or JavaScript code that calls a provider other than OpenAI. A TypeScript app that only calls OpenAI directly is case 1, even if it has `@opentelemetry/*` packages.
+Detect: `package.json` with `ai` or `@vercel/otel`, or TypeScript or JavaScript code that calls a provider other than OpenAI or Anthropic. A TypeScript app that only calls OpenAI or Anthropic directly is case 1, even if it has `@opentelemetry/*` packages.
 
 Change: send OTLP to Zoroval from `instrumentation.ts`, with the key read from the environment:
 
@@ -197,6 +197,8 @@ Ask which services send traces. Then apply the matching case to each chosen serv
 Detect: `.env*` files (with tracked and ignored status), a dotenv loader, Dockerfile, `railway.json`, `vercel.json`, `fly.toml`, Kubernetes manifests, CI files, secrets-manager references.
 
 Development: `zoroval login` writes the key to the git-ignored env file (it checks: inside the project, not a symlink, untracked, git-ignored; mode 600). In TypeScript the file is `.dev.vars` for a Worker, `.env.local` for Next.js and `.env` otherwise; pick another with `--file <path>`. If the app does not load that file, tell the user to run it with their dotenv loader (for example `dotenv run -- python app.py`, or `node --env-file-if-exists=.env` for Node) or export the variable; do not add a loader without asking. Never use plain `--env-file` in a start script, it stops the app where `.env` is missing.
+
+Zoroval focuses on production traffic so Review surfaces real user failures rather than development noise. If you want to test staging separately, create a separate Zoroval project for staging.
 
 Use these steps for an authorized production deployment to the same Zoroval project and ingest endpoint.
 
