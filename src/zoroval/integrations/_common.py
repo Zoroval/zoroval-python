@@ -230,6 +230,9 @@ class Generation:
         parent = otel_trace.get_current_span()
         if not parent.get_span_context().is_valid:
             attrs.update(_context.root_attributes(None, None))
+        run_kind = _context.current_run_kind()
+        if run_kind:
+            attrs[_context.RUN_KIND] = run_kind
         for key, value in (request_attributes or {}).items():
             if value is not None:
                 attrs[key] = value
