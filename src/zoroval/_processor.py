@@ -203,6 +203,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         self.filter_spans = filter_spans
         self.skip_content_when_sampled_out = skip_content_when_sampled_out
         self._notes = _Bounded(_MAX_NOTES)          # span id -> conversation id (inherited or explicit)
+        self._run_kinds = _Bounded(_MAX_NOTES)      # span id -> run kind ("automated")
         self._suppressed = _Bounded(_MAX_NOTES)     # span id -> True (native child of our generation)
         self._generations = _Bounded(_MAX_NOTES)    # our generation span ids
         # span id -> its content still to process. The span itself holds the only strong reference.
@@ -316,6 +317,7 @@ class ZorovalSpanProcessor(SpanProcessor):
                 return
             if scope == SCOPE_NAME:
                 return
+            parent_span = None
             conversation = _context.current_conversation_id()
             if conversation is None:
                 parent_span = otel_trace.get_current_span(parent_context)
@@ -324,6 +326,17 @@ class ZorovalSpanProcessor(SpanProcessor):
                 conversation = inherited_conversation(span.attributes)
             if conversation is not None:
                 self._notes.put(span_id, conversation)
+            run_kind = _context.current_run_kind()
+            if run_kind is None:
+                if parent_span is None:
+                    parent_span = otel_trace.get_current_span(parent_context)
+                parent_attrs = getattr(parent_span, "attributes", None)
+                if parent_attrs:
+                    parent_kind = parent_attrs.get(_context.RUN_KIND)
+                    if isinstance(parent_kind, str) and parent_kind.strip().lower() in _context.AUTOMATED_RUN_KINDS:
+                        run_kind = "automated"
+            if run_kind is not None:
+                self._run_kinds.put(span_id, run_kind)
         except Exception as error:  # noqa: BLE001
             internal_error("on_start", error)
 
@@ -339,6 +352,7 @@ class ZorovalSpanProcessor(SpanProcessor):
         COUNTERS.add("spans_seen")
         span_id = span.context.span_id
         note = self._notes.pop(span_id, None)
+        run_kind_note = self._run_kinds.pop(span_id, None)
         work: Any = self._deferred.pop(span_id, None)
         suppressed = self._suppressed.pop(span_id, None)
         if suppressed or _context.is_ignored():
@@ -368,6 +382,10 @@ class ZorovalSpanProcessor(SpanProcessor):
         extras = None
         if note and "zoroval.conversation.id" not in attrs and "gen_ai.conversation.id" not in attrs:
             extras = {"gen_ai.conversation.id": note}
+        if run_kind_note and _context.RUN_KIND not in attrs:
+            if extras is None:
+                extras = {}
+            extras[_context.RUN_KIND] = run_kind_note
         size = estimate_size(span)
         if work is not None:
             size += work.size

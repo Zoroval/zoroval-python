@@ -40,28 +40,67 @@ INPUT = "zoroval.input"
 OUTPUT = "zoroval.output"
 GROUPING = "zoroval.grouping"
 TEST = "zoroval.test"
+RUN_KIND = "zoroval.run.kind"
+AUTOMATED_RUN_KINDS = frozenset(("automated", "scheduled", "test"))
 REDACTED = "zoroval.redacted"
 TRUNCATED = "zoroval.truncated_bytes"
 OVERHEAD = "zoroval.sdk.overhead_us"   # our own time inside a model call, in whole microseconds
 
 
 class _ConversationScope:
-    __slots__ = ("id", "user_id", "tags", "metadata")
+    __slots__ = ("id", "user_id", "tags", "metadata", "run_kind")
 
     def __init__(self, conversation_id: str, user_id: Optional[str], tags: Optional[Sequence[str]],
-                 metadata: Optional[dict]) -> None:
+                 metadata: Optional[dict], run_kind: Optional[str] = None) -> None:
         self.id = conversation_id
         self.user_id = user_id
         self.tags = list(tags or [])
         self.metadata = dict(metadata or {})
+        self.run_kind = run_kind
 
 
 _conversation: contextvars.ContextVar[Optional[_ConversationScope]] = \
     contextvars.ContextVar("zoroval_conversation", default=None)
 _root: contextvars.ContextVar[Optional["Observation"]] = contextvars.ContextVar("zoroval_root", default=None)
+_run_kind: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("zoroval_run_kind", default=None)
 _test: contextvars.ContextVar[bool] = contextvars.ContextVar("zoroval_test", default=False)
 _ignore: contextvars.ContextVar[bool] = contextvars.ContextVar("zoroval_ignore", default=False)
 _OTEL_SUPPRESS_KEY: Optional[str] = getattr(otel_context, "_SUPPRESS_INSTRUMENTATION_KEY", None)
+
+
+def normalize_run_kind(value: Any) -> Optional[str]:
+    """Normalize a run kind value to 'automated', or None when unset or unknown."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip().lower()
+        if not cleaned:
+            return None
+        if cleaned in AUTOMATED_RUN_KINDS:
+            return "automated"
+    log_once(
+        "unknown-run-kind",
+        "zoroval: unknown run kind %r; ignoring. Accepted values: automated, scheduled, test.",
+        value,
+    )
+    return None
+
+
+def current_run_kind() -> Optional[str]:
+    """The active run kind from the current context, conversation scope, or parent span."""
+    kind = _run_kind.get()
+    if kind is not None:
+        return kind
+    scope = _conversation.get()
+    if scope is not None and scope.run_kind is not None:
+        return scope.run_kind
+    parent = otel_trace.get_current_span()
+    parent_attrs = getattr(parent, "attributes", None)
+    if parent_attrs:
+        parent_kind = parent_attrs.get(RUN_KIND)
+        if isinstance(parent_kind, str) and parent_kind.strip().lower() in AUTOMATED_RUN_KINDS:
+            return "automated"
+    return None
 
 
 def is_ignored(ctx: Any = None) -> bool:
@@ -474,7 +513,7 @@ class _SpanScope:
     def __init__(self, kind: str, name: Optional[str], *, input: Any = None, metadata: Optional[dict] = None,
                  user_id: Any = None, tags: Optional[Sequence[str]] = None, call_id: Optional[str] = None,
                  arguments: Any = None, capture_input: bool = True, capture_output: bool = True,
-                 obs_type: Optional[str] = None) -> None:
+                 obs_type: Optional[str] = None, run_kind: Optional[str] = None) -> None:
         self.kind = kind
         self.name = name
         self.input = input
@@ -486,8 +525,10 @@ class _SpanScope:
         self.capture_input = capture_input
         self.capture_output = capture_output
         self.obs_type = obs_type
+        self.run_kind = run_kind
         self._token: Any = None
         self._root_token: Any = None
+        self._run_kind_token: Any = None
         self._obs: Optional[Observation] = None
         self._span: Any = None
 
@@ -514,6 +555,9 @@ class _SpanScope:
         is_root = kind in ("turn", "trace")
         attrs: dict[str, Any] = {OBS_TYPE: self.obs_type or kind}
         attrs.update(conversation_attributes())
+        run_kind = self.run_kind or current_run_kind()
+        if run_kind:
+            attrs[RUN_KIND] = run_kind
         if is_root:
             attrs.update(root_attributes(self.user_id, self.tags))
         if kind == "tool":
@@ -524,6 +568,8 @@ class _SpanScope:
         span = state.tracer.start_span(name, kind=SpanKind.INTERNAL, attributes=attrs)
         self._span = span
         self._token = otel_context.attach(otel_trace.set_span_in_context(span))
+        if self.run_kind:
+            self._run_kind_token = _run_kind.set(self.run_kind)
         obs = Observation(span, kind, is_root=is_root)
         self._obs = obs
         if is_root:
@@ -559,6 +605,12 @@ class _SpanScope:
         except Exception as inner:  # noqa: BLE001
             internal_error(f"{self.kind}.end", inner)
         finally:
+            if self._run_kind_token is not None:
+                try:
+                    _run_kind.reset(self._run_kind_token)
+                except ValueError:
+                    _run_kind.set(None)
+                self._run_kind_token = None
             if self._token is not None:
                 try:
                     otel_context.detach(self._token)
@@ -611,7 +663,7 @@ class _SpanScope:
                            metadata=self.metadata, user_id=self.user_id, tags=self.tags, call_id=self.call_id,
                            arguments=arguments if self.kind == "tool" else None,
                            capture_input=self.capture_input, capture_output=self.capture_output,
-                           obs_type=self.obs_type)
+                           obs_type=self.obs_type, run_kind=self.run_kind)
         return scope
 
 
@@ -680,20 +732,30 @@ class conversation:  # noqa: N801 - reads as a function at the call site
     """
 
     def __init__(self, conversation_id: Any, *, user_id: Any = None, tags: Optional[Sequence[str]] = None,
-                 metadata: Optional[dict] = None) -> None:
+                 metadata: Optional[dict] = None, kind: Optional[str] = None) -> None:
         self._id = normalize_conversation_id(conversation_id)
         if self._id is None:
             log_once("conversation-empty", "zoroval: conversation() got an empty id; turns stay ungrouped.")
-        self._scope = _ConversationScope(self._id, normalize_user_id(user_id), tags, metadata) \
+        self._run_kind = normalize_run_kind(kind)
+        self._scope = _ConversationScope(self._id, normalize_user_id(user_id), tags, metadata, self._run_kind) \
             if self._id else None
         self._token: Any = None
+        self._run_kind_token: Any = None
 
     def __enter__(self) -> "conversation":
         if self._scope is not None:
             self._token = _conversation.set(self._scope)
+        if self._run_kind is not None:
+            self._run_kind_token = _run_kind.set(self._run_kind)
         return self
 
     def __exit__(self, *exc: Any) -> bool:
+        if self._run_kind_token is not None:
+            try:
+                _run_kind.reset(self._run_kind_token)
+            except ValueError:
+                _run_kind.set(None)
+            self._run_kind_token = None
         if self._token is not None:
             try:
                 _conversation.reset(self._token)
@@ -714,19 +776,23 @@ class conversation:  # noqa: N801 - reads as a function at the call site
 
 
 def turn(name: Optional[str] = None, *, input: Any = None, user_id: Any = None,
-         tags: Optional[Sequence[str]] = None, metadata: Optional[dict] = None) -> _SpanScope:
+         tags: Optional[Sequence[str]] = None, metadata: Optional[dict] = None,
+         kind: Optional[str] = None) -> _SpanScope:
     """The root span of one user turn. Use inside conversation()."""
     if callable(name):
         return _SpanScope("turn", None)(name)  # type: ignore[return-value]
-    return _SpanScope("turn", name, input=input, user_id=user_id, tags=tags, metadata=metadata)
+    return _SpanScope("turn", name, input=input, user_id=user_id, tags=tags, metadata=metadata,
+                      run_kind=normalize_run_kind(kind))
 
 
 def trace(name: Optional[str] = None, *, input: Any = None, user_id: Any = None,
-          tags: Optional[Sequence[str]] = None, metadata: Optional[dict] = None) -> _SpanScope:
+          tags: Optional[Sequence[str]] = None, metadata: Optional[dict] = None,
+          kind: Optional[str] = None) -> _SpanScope:
     """The root span of one run (agent or batch job). Inside conversation() it acts as a turn."""
     if callable(name):
         return _SpanScope("trace", None)(name)  # type: ignore[return-value]
-    return _SpanScope("trace", name, input=input, user_id=user_id, tags=tags, metadata=metadata)
+    return _SpanScope("trace", name, input=input, user_id=user_id, tags=tags, metadata=metadata,
+                      run_kind=normalize_run_kind(kind))
 
 
 def step(name: Any = None, *, input: Any = None, metadata: Optional[dict] = None, type: str = "step",
@@ -861,6 +927,77 @@ def ignore(func: Optional[Callable[..., Any]] = None) -> Any:
     if callable(func):
         return _decorate_ignore(func)
     return _IgnoreScope()
+
+
+class _AutomatedScope:
+    """Mark spans inside a block or decorated function (sync or async) as automated."""
+
+    def __init__(self, run_kind: Optional[str]) -> None:
+        self._run_kind = run_kind
+        self._token: Any = None
+
+    def __enter__(self) -> None:
+        if self._run_kind is not None:
+            self._token = _run_kind.set(self._run_kind)
+        return None
+
+    def __exit__(self, *exc: Any) -> bool:
+        if self._token is not None:
+            try:
+                _run_kind.reset(self._token)
+            except ValueError:
+                _run_kind.set(None)
+            self._token = None
+        return False
+
+    async def __aenter__(self) -> None:
+        return self.__enter__()
+
+    async def __aexit__(self, *exc: Any) -> bool:
+        return self.__exit__(*exc)
+
+    def __call__(self, func: Callable[..., Any]) -> Callable[..., Any]:
+        return _decorate_automated(func, self._run_kind)
+
+
+def _decorate_automated(func: Callable[..., Any], run_kind: Optional[str]) -> Callable[..., Any]:
+    if inspect.iscoroutinefunction(func):
+        @functools.wraps(func)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            token = _run_kind.set(run_kind) if run_kind is not None else None
+            try:
+                return await func(*args, **kwargs)
+            finally:
+                if token is not None:
+                    try:
+                        _run_kind.reset(token)
+                    except ValueError:
+                        _run_kind.set(None)
+        return async_wrapper
+
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        token = _run_kind.set(run_kind) if run_kind is not None else None
+        try:
+            return func(*args, **kwargs)
+        finally:
+            if token is not None:
+                try:
+                    _run_kind.reset(token)
+                except ValueError:
+                    _run_kind.set(None)
+    return wrapper
+
+
+def automated(kind: Any = "automated") -> Any:
+    """Mark spans in a block or function (sync or async) with zoroval.run.kind="automated".
+
+    Accepts "automated", "scheduled", or "test" (case-insensitive); unknown values fail open.
+    Never sets zoroval.test (reserved for `zoroval doctor`).
+    """
+    if callable(kind):
+        return _decorate_automated(kind, "automated")
+    return _AutomatedScope(normalize_run_kind(kind))
 
 
 class test_mode:  # noqa: N801
