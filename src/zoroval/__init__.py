@@ -12,14 +12,14 @@ The SDK never raises into your code, never blocks your requests, caps its memory
 within `shutdown_timeout` seconds.
 """
 
-from ._context import (Observation, conversation, current_observation, ignore, set_metadata, set_tags, set_user,
-                       step, tool, trace, turn)
+from ._context import (Observation, automated, conversation, current_observation, ignore, set_metadata, set_tags,
+                       set_user, step, tool, trace, turn)
 from ._setup import flush, init, instrument_anthropic, instrument_openai, shutdown, status
 from ._version import __version__
 
 __all__ = [
     "init", "shutdown", "flush", "status",
-    "conversation", "turn", "trace", "step", "tool", "ignore",
+    "conversation", "turn", "trace", "step", "tool", "ignore", "automated",
     "set_user", "set_tags", "set_metadata", "current_observation", "Observation",
     "instrument_openai", "instrument_anthropic",
     "__version__",
