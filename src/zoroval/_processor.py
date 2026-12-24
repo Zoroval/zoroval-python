@@ -83,6 +83,20 @@ _GROW_AFTER_OK = 4              # sends in a row before a halved batch size doub
 _LIVE: "weakref.WeakSet[ZorovalSpanProcessor]" = weakref.WeakSet()
 
 
+def _is_generation_span(span: ReadableSpan, attrs: dict[str, Any]) -> bool:
+    if attrs.get("zoroval.observation.type") == "trace" or attrs.get("zoroval.grouping") == "not_chat":
+        return False
+    if attrs.get("zoroval.observation.type") == "generation":
+        return True
+    if attrs.get("gen_ai.operation.name") in ("chat", "text_completion", "generate_content"):
+        return True
+    if attrs.get("openinference.span.kind") == "LLM":
+        return True
+    if attrs.get("langfuse.observation.type") == "generation":
+        return True
+    return False
+
+
 def is_genai_span(span: ReadableSpan) -> bool:
     scope = span.instrumentation_scope.name if span.instrumentation_scope else ""
     if scope and scope.startswith(GENAI_SCOPE_PREFIXES):
@@ -291,6 +305,9 @@ class ZorovalSpanProcessor(SpanProcessor):
         try:
             scope = span.instrumentation_scope.name if span.instrumentation_scope else ""
             span_id = span.context.span_id
+            if _context.is_ignored(parent_context):
+                self._suppressed.put(span_id, True)
+                return
             parent = span.parent
             if scope != SCOPE_NAME and parent is not None and parent.span_id in self._generations:
                 # The provider SDK's own span for the same call (for example the Anthropic
@@ -323,7 +340,8 @@ class ZorovalSpanProcessor(SpanProcessor):
         span_id = span.context.span_id
         note = self._notes.pop(span_id, None)
         work: Any = self._deferred.pop(span_id, None)
-        if self._suppressed.pop(span_id, None):
+        suppressed = self._suppressed.pop(span_id, None)
+        if suppressed or _context.is_ignored():
             COUNTERS.add("spans_filtered")
             return
         if self.filter_spans and not is_genai_span(span):
@@ -332,6 +350,18 @@ class ZorovalSpanProcessor(SpanProcessor):
         attrs = span.attributes or {}
         explicit = attrs.get("zoroval.conversation.id")
         conversation = explicit if isinstance(explicit, str) else (note or inherited_conversation(attrs))
+        if not self.cfg.capture_ungrouped and _is_generation_span(span, attrs):
+            has_parent = span.parent is not None and span.parent.is_valid
+            has_previous_response = bool(attrs.get("gen_ai.openai.previous_response_id"))
+            if not conversation and not has_parent and not has_previous_response:
+                COUNTERS.add("skipped_ungrouped")
+                log_once(
+                    "skipped-ungrouped",
+                    "zoroval: skipped an ungrouped LLM call because capture_ungrouped is False. "
+                    "Wrap chat handlers in zoroval.conversation(chat_id), non-chat jobs in zoroval.trace(name), "
+                    "or internal helpers in zoroval.ignore().",
+                )
+                return
         if not sample_keep(sample_key(conversation, span.context.trace_id), self.cfg.sample_rate):
             COUNTERS.add("spans_sampled_out")
             return

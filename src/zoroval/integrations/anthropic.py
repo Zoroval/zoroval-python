@@ -251,7 +251,7 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
     if is_async:
         @functools.wraps(original)
         async def async_wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if wrapped_over(owner, method, async_wrapper):
+            if wrapped_over(owner, method, async_wrapper) or _context.is_ignored():
                 return await original(self, *args, **kwargs)
             begun = time.perf_counter_ns()
             gen = safe("anthropic.start", _start, self, kwargs)
@@ -287,7 +287,7 @@ def _wrap_create(original: Any, is_async: bool, owner: type, method: str) -> Any
 
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if wrapped_over(owner, method, wrapper):
+        if wrapped_over(owner, method, wrapper) or _context.is_ignored():
             return original(self, *args, **kwargs)
         begun = time.perf_counter_ns()
         gen = safe("anthropic.start", _start, self, kwargs)
@@ -342,6 +342,8 @@ class _StreamManager:
         self._proxy = proxy
 
     def __enter__(self) -> Any:
+        if _context.is_ignored():
+            return self._manager.__enter__()
         begun = time.perf_counter_ns()
         gen = safe("anthropic.start", _start, self._resource, self._kwargs, True)
         if gen is None or not gen.active:
@@ -367,6 +369,8 @@ class _StreamManager:
                 safe("anthropic.stream_end", self._proxy._end, exc[1] if isinstance(exc[1], Exception) else None)
 
     async def __aenter__(self) -> Any:
+        if _context.is_ignored():
+            return await self._manager.__aenter__()
         begun = time.perf_counter_ns()
         gen = safe("anthropic.start", _start, self._resource, self._kwargs, True)
         if gen is None or not gen.active:
@@ -396,7 +400,7 @@ def _wrap_stream(original: Any, owner: type) -> Any:
     @functools.wraps(original)
     def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
         manager = original(self, *args, **kwargs)
-        if wrapped_over(owner, "stream", wrapper):
+        if wrapped_over(owner, "stream", wrapper) or _context.is_ignored():
             return manager
         try:
             return _StreamManager(manager, self, kwargs)
