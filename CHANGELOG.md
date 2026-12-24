@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.0
+
+- Add `ignore()` context manager and decorator to suppress tracing for internal background LLM calls (title generators, routers, topic or memory workers).
+- Add opt-in `capture_ungrouped` option (default `True` for compatibility; `False` drops ungrouped calls).
+- Add `doctor` output and test trace attributes for clearer onboarding checks.
+- Add automated run kind support (`zoroval.run.kind` via `automated_run()` / `run_kind`) for scheduled jobs, canaries, and batch runs.
+- Sync `get-started.md` and `skills/setup/SKILL.md` with `https://zoroval.com/get-started.md`.
+
 ## 0.5.0
 
 - Opt-in local HMAC-SHA256 `user_id` hashing (off by default): enable with `hash_user_id=True` or `ZOROVAL_HASH_USER_ID=1`, with optional `user_id_salt` / `ZOROVAL_USER_ID_SALT` (defaults to `"zoroval:user_id:v1"`). Outputs stable `u_<16hex>` pseudonyms shared across Zoroval SDKs.
